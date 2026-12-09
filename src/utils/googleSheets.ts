@@ -300,7 +300,7 @@ export async function fetchFastRegionalIdentifiers(
     });
   }
 
-  // 2. Fetch Tab 1 'General Information'!A2:AH in parallel across all 12 regional sheets (direct OAuth + backend proxy fallback)
+  // 2. Fetch Tab 1 'General Information'!A2:AI in parallel across all 12 regional sheets (direct OAuth + backend proxy fallback)
   let token = getEffectiveGoogleToken(accessToken);
   const parseGeneralRowsToAssets = (area: string, rows: any[][]): CableAsset[] => {
     const parsed: CableAsset[] = [];
@@ -327,6 +327,7 @@ export async function fetchFastRegionalIdentifiers(
       const assetValue = (row[31] || '').toString().trim(); // Column AF
       const equipmentId = (row[32] || row[30] || '').toString().trim(); // Column AG
       const qrDocument = (row[33] || '').toString().trim(); // Column AH
+      const phase = (row[34] || '').toString().trim(); // Column AI
 
       const parsedEq = equipmentId ? parseEquipmentIdDetails(equipmentId) : {};
 
@@ -386,7 +387,8 @@ export async function fetchFastRegionalIdentifiers(
         size,
         assetValue,
         equipmentId: equipmentId || `PEA-${rawArea}-${idx + 1}`,
-        qrDocument
+        qrDocument,
+        phase
       } as any);
     });
     return parsed;
@@ -402,7 +404,7 @@ export async function fetchFastRegionalIdentifiers(
           // Try direct Google Sheets API when OAuth token is present
           if (token) {
             try {
-              const range = encodeURIComponent("'General Information'!A2:AH");
+              const range = encodeURIComponent("'General Information'!A2:AI");
               const res = await fetchWithRetry(
                 `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}?majorDimension=ROWS`,
                 { headers: { Authorization: `Bearer ${token}` } },
@@ -662,7 +664,7 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
       title: `PEA Cable Asset Database${areaSuffix}`
     },
     sheets: [
-      { properties: { title: 'General Information' } },
+      { properties: { title: 'General Information', gridProperties: { columnCount: 40 } } },
       { properties: { title: 'Engineering Information' } },
       { properties: { title: 'Visual & Thermal Images' } },
       { properties: { title: 'PD & Diagnostic Data' } }
@@ -715,7 +717,7 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
     valueInputOption: 'USER_ENTERED',
     data: [
       {
-        range: "'General Information'!A1:AH1",
+        range: "'General Information'!A1:AI1",
         values: [[
           'Number', 'Timestamp', 'Name of user or admin', 'Voltage Level (kV)', 'City', 
           'Equipment type', 'Product Manufacturer', 'Country of Origin', 'Location type', 
@@ -723,7 +725,7 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
           'Equipment Number ADS', 'Account Asset Number (AA)', 'Production Month', 'Installation Date', 
           'WBS', 'Business Type', 'Cost Center', 'GISTAG', 'Class', 'Contract Number', 
           'Feeder', 'Substation ID', 'Operate ID', 'Serial Number', 'Model', 'Work Order', 
-          'Size', 'Asset Value', 'Equipment ID', 'QR Document'
+          'Size', 'Asset Value', 'Equipment ID', 'QR Document', 'Phase'
         ]]
       },
       {
@@ -766,21 +768,21 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
     valueInputOption: 'USER_ENTERED',
     data: [
       {
-        range: "'General Information'!A2:AG3",
+        range: "'General Information'!A2:AI3",
         values: [
           [
             1, '2026-07-15 10:30:00', 'Somsak PEA', '115', 'Chiang Mai', 'Underground Cable', 
             'Prysmian Group', 'Germany', 'Transmission Line', 'Chiang Mai 2 Substation', 
             'Main Highway Road 107', '18.7883, 98.9853', '2018', 'PEA-N1-UG01', 'SAP-9081234', 
             'ADS-1001', '07/2018', '2018-07-15', 'WBS-N1-001', 'Utility', 'CC-N1-908', 'GIS-N1-UG01', 
-            'Class A', 'CN-2018-001', 'FDR-501', 'SUB-CM2', 'OP-N1-01', 'SN-Pry-001', 'Model A', 'WO-99881', '3x240 sq.mm', '2,500,000 THB', 'N1-115kV-2018-UND-PEA-N1-UG01'
+            'Class A', 'CN-2018-001', 'FDR-501', 'SUB-CM2', 'OP-N1-01', 'SN-Pry-001', 'Model A', 'WO-99881', '3x240 sq.mm', '2,500,000 THB', 'N1-115kV-2018-UND-PEA-N1-UG01', '', 'A'
           ],
           [
             2, '2026-07-16 11:24:00', 'Somsak PEA', '115', 'Chiang Mai', 'Termination', 
             'ABB Hitachi', 'Sweden', 'Substation', 'Chiang Mai 2 Substation', 'Substation Bay 04', 
             '18.7905, 98.9950', '2018', 'PEA-N1-TR01', 'SAP-9081235', 'ADS-1002', '07/2018', '2018-07-16', 
             'WBS-N1-002', 'Utility', 'CC-N1-908', 'GIS-N1-TR01', 'Class A', 'CN-2018-002', 'FDR-501', 'SUB-CM2', 
-            'OP-N1-02', 'SN-ABB-001', 'Model B', 'WO-99882', '115kV Plug-in', '1,800,000 THB', 'N1-115kV-2018-TER-PEA-N1-TR01'
+            'OP-N1-02', 'SN-ABB-001', 'Model B', 'WO-99882', '115kV Plug-in', '1,800,000 THB', 'N1-115kV-2018-TER-PEA-N1-TR01', '', 'B'
           ]
         ]
       },
@@ -1097,7 +1099,7 @@ export async function uploadFileToDrive(
     throw new Error('Missing file for upload');
   }
 
-  const isImage = file.type?.startsWith('image/') || /\.(jpg|jpeg|png|gif|webp|bmp|svg)$/i.test(file.name);
+  const isImage = file.type?.startsWith('image/') || /\.(jpg|jpeg|png|gif|webp|bmp|svg|heic|heif|avif|tif|tiff)$/i.test(file.name);
   const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
   let cleanFolderId = folderId ? String(folderId).trim() : '';
 
@@ -1418,6 +1420,7 @@ export function alignRowWithHeaders(headers: string[], data: Record<string, any>
     if (norm === 'assetvalue' || norm === 'value' || (headers.length >= 30 && idx === 31)) return data.assetValue ?? defaultValues[idx] ?? '';
     if (norm === 'equipmentid' || (headers.length >= 30 && idx === 32)) return data.equipmentId ?? defaultValues[idx] ?? '';
     if (norm === 'qrdocument' || norm === 'qrdocumenturl' || norm === 'qrdocumentlink' || (headers.length >= 30 && idx === 33)) return data.qrDocument ?? defaultValues[idx] ?? '';
+    if (norm === 'phase' || (headers.length >= 30 && idx === 34)) return data.phase ?? defaultValues[idx] ?? '';
     
     // Standard Engineering Information
     if (norm === 'loadcurrentamps' || norm === 'loadcurrent') return data.loadCurrent ?? defaultValues[idx] ?? '';
@@ -1804,6 +1807,7 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
     const assetValue = getVal('assetvalue') || getVal('value') || cleanStr(row[31]);
     let equipmentId = getVal('equipmentid') || cleanStr(row[32]);
     const qrDocument = getVal('qrdocument') || getVal('qrdocumenturl') || getVal('qrdocumentlink') || cleanStr(row[33]);
+    const phase = getVal('phase') || cleanStr(row[34]);
 
     // Fallbacks if equipmentid didn't match directly
     if (!equipmentId) {
@@ -1861,7 +1865,7 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       'assetnumber', 'accountassetnumberaa', 'adsnumber', 'aanumber', 'productionmonth',
       'installationdate', 'wbs', 'wbscode', 'businesstype', 'costcenter', 'gistag', 'class',
       'contractnumber', 'feeder', 'substationid', 'operateid', 'serialnumber', 'model',
-      'workorder', 'size', 'assetvalue', 'value', 'equipmentid', 'qrdocument', 'qrdocumenturl', 'qrdocumentlink'
+      'workorder', 'size', 'assetvalue', 'value', 'equipmentid', 'qrdocument', 'qrdocumenturl', 'qrdocumentlink', 'phase'
     ];
 
     const customFields: Record<string, string> = {};
@@ -1908,6 +1912,7 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       assetValue,
       equipmentId,
       qrDocument,
+      phase,
       customFields
     };
   });
@@ -3264,7 +3269,7 @@ export async function batchUpdateSheetRows(
       const match = upd.range.match(/^(?:'([^']+)'|([^!]+))!A(\d+):([A-Z]+)(\d+)?/i);
       const sheetName = match ? (match[1] || match[2] || 'General Information') : 'General Information';
       const rowIndex = match ? parseInt(match[3], 10) : 2;
-      const maxCol = match ? (match[4] || 'AH') : 'AH';
+      const maxCol = match ? (match[4] || 'AI') : 'AI';
 
       await executeUniversalSheetUpdate(
         accessToken,
@@ -4022,6 +4027,188 @@ export async function removeColumnMFromAll12EngineeringSheets(
     totalChecked: results.length,
     removedCount: results.filter(r => r.status === 'removed').length,
     alreadyCleanCount: results.filter(r => r.status === 'already_clean').length,
+    failedCount: results.filter(r => r.status === 'error').length,
+    results
+  };
+}
+
+export interface PhaseColumnEnsureResult {
+  spreadsheetId: string;
+  title: string;
+  status: 'updated' | 'already_present' | 'error';
+  message?: string;
+}
+
+/**
+ * Ensures Column AI ("Phase") header and its 9 dropdown options
+ * ("A", "B", "C", "A1", "B1", "C1", "A2", "B2", "C2") exist on
+ * Tab 1 ("General Information") across all 12 regional Google Sheets files.
+ */
+export async function ensurePhaseColumnInAll12Sheets(
+  accessToken?: string | null,
+  knownSpreadsheetIds: string[] = []
+): Promise<{
+  totalChecked: number;
+  updatedCount: number;
+  alreadyPresentCount: number;
+  failedCount: number;
+  results: PhaseColumnEnsureResult[];
+}> {
+  const PHASE_VALUES = ['A', 'B', 'C', 'A1', 'B1', 'C1', 'A2', 'B2', 'C2'];
+  const token = getEffectiveGoogleToken(accessToken);
+  const candidateIds = new Set<string>(
+    knownSpreadsheetIds.map(id => (id || '').trim()).filter(Boolean)
+  );
+
+  if (token) {
+    try {
+      const masterMap = await getMasterSpreadsheetsMap(token);
+      Object.values(masterMap.spreadsheets || {}).forEach(id => {
+        if (id && id.trim()) candidateIds.add(id.trim());
+      });
+    } catch (e) {
+      console.warn('Could not read master spreadsheets map during Phase Col AI ensure:', e);
+    }
+  }
+
+  try {
+    const authHeaders = await getAuthHeadersForApi().catch(() => ({} as Record<string, string>));
+    const res = await fetch('/api/sheets/ensure-general-phase-col-ai', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders
+      },
+      body: JSON.stringify({
+        spreadsheetIds: Array.from(candidateIds),
+        token: token || undefined,
+        userEmail: authHeaders['x-pea-user-email'] || undefined
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) {
+      return {
+        totalChecked: data.totalChecked ?? 0,
+        updatedCount: data.updatedCount ?? 0,
+        alreadyPresentCount: data.alreadyPresentCount ?? 0,
+        failedCount: data.failedCount ?? 0,
+        results: Array.isArray(data.results) ? data.results : []
+      };
+    }
+  } catch (proxyErr) {
+    console.warn('Server Phase Col AI ensure fallback to direct Sheets API:', proxyErr);
+  }
+
+  if (!token) {
+    return {
+      totalChecked: 0,
+      updatedCount: 0,
+      alreadyPresentCount: 0,
+      failedCount: 0,
+      results: []
+    };
+  }
+
+  const results: PhaseColumnEnsureResult[] = [];
+  for (const spId of Array.from(candidateIds)) {
+    let spTitle = spId;
+    try {
+      const metaRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}?fields=properties.title,sheets.properties`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!metaRes.ok) {
+        results.push({ spreadsheetId: spId, title: spTitle, status: 'error', message: `HTTP ${metaRes.status}` });
+        continue;
+      }
+      const meta = await metaRes.json();
+      spTitle = meta?.properties?.title || spId;
+      const genSheet = (meta?.sheets || []).find((s: any) => {
+        const t = (s?.properties?.title || '').toLowerCase().trim();
+        return t.includes('general') || t === 'sheet1';
+      });
+      if (!genSheet?.properties) {
+        results.push({ spreadsheetId: spId, title: spTitle, status: 'error', message: 'General Information tab not found' });
+        continue;
+      }
+      const genTitle = genSheet.properties.title;
+      const genSheetId = genSheet.properties.sheetId;
+      const currentCols = genSheet.properties.gridProperties?.columnCount || 26;
+      if (currentCols < 40) {
+        await fetchWithBackoff(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              requests: [{
+                updateSheetProperties: {
+                  properties: { sheetId: genSheetId, gridProperties: { columnCount: 46 } },
+                  fields: 'gridProperties.columnCount'
+                }
+              }]
+            })
+          }
+        ).catch(() => {});
+      }
+
+      const hdrRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!A1:AZ1`)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const hdrData = hdrRes.ok ? await hdrRes.json() : {};
+      const headers: string[] = hdrData?.values?.[0] || [];
+      const existingPhaseIdx = headers.findIndex(h => normalizeHeader(h) === 'phase');
+      const targetColIdx = existingPhaseIdx !== -1 ? existingPhaseIdx : 34;
+
+      let updated = false;
+      if (existingPhaseIdx === -1 && !String(headers[34] || '').trim()) {
+        const putRes = await fetchWithBackoff(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!AI1`)}?valueInputOption=USER_ENTERED`,
+          {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ range: `'${genTitle}'!AI1`, majorDimension: 'ROWS', values: [['Phase']] })
+          }
+        );
+        if (putRes.ok) updated = true;
+      }
+
+      await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            requests: [{
+              setDataValidation: {
+                range: { sheetId: genSheetId, startRowIndex: 1, startColumnIndex: targetColIdx, endColumnIndex: targetColIdx + 1 },
+                rule: {
+                  condition: { type: 'ONE_OF_LIST', values: PHASE_VALUES.map(v => ({ userEnteredValue: v })) },
+                  showCustomUi: true,
+                  strict: false
+                }
+              }
+            }]
+          })
+        }
+      ).catch(() => {});
+
+      results.push({
+        spreadsheetId: spId,
+        title: spTitle,
+        status: updated ? 'updated' : 'already_present'
+      });
+    } catch (err: any) {
+      results.push({ spreadsheetId: spId, title: spTitle, status: 'error', message: err?.message || 'Error' });
+    }
+  }
+
+  return {
+    totalChecked: results.length,
+    updatedCount: results.filter(r => r.status === 'updated').length,
+    alreadyPresentCount: results.filter(r => r.status === 'already_present').length,
     failedCount: results.filter(r => r.status === 'error').length,
     results
   };

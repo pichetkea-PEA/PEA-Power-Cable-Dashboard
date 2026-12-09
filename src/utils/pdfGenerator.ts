@@ -288,6 +288,7 @@ export function exportAssetToPDF(asset: CableAsset) {
             <div class="sub-section-header">Basic Cable Identification</div>
             <div class="row"><span class="label">Equipment Number ADS</span><span class="value mono">${asset.assetNumber || 'N/A'}</span></div>
             <div class="row"><span class="label">PEA Grid Number</span><span class="value mono">${asset.peaNumber || 'N/A'}</span></div>
+            <div class="row"><span class="label">Phase</span><span class="value mono">${asset.phase || 'N/A'}</span></div>
             <div class="row"><span class="label">Manufacturer</span><span class="value">${asset.manufacturer || 'N/A'}</span></div>
             <div class="row"><span class="label">Country of Origin</span><span class="value">${asset.country || 'N/A'}</span></div>
             <div class="row"><span class="label">Model</span><span class="value">${asset.model || 'N/A'}</span></div>

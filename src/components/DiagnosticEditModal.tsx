@@ -2,6 +2,7 @@ import React, { useState, useRef } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { CableAsset, PDDiagnosticInformation } from '../types';
 import { logAssetActivity, deriveAssetArea } from '../utils/auditLogger';
+import { processUploadedImageFile } from '../utils/imagePreview';
 import { 
   X, 
   Save, 
@@ -137,15 +138,19 @@ export default function DiagnosticEditModal({
 
   if (!isOpen) return null;
 
-  const handlePrpdFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePrpdFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    setSelectedPrpdFile(file);
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      setPrpdPreviewUrl(event.target?.result as string);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const processed = await processUploadedImageFile(file);
+      setSelectedPrpdFile(processed.file);
+      if (processed.previewUrl) {
+        setPrpdPreviewUrl(processed.previewUrl);
+      }
+    } catch {
+      setSelectedPrpdFile(file);
+    }
   };
 
   const handlePdfFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {

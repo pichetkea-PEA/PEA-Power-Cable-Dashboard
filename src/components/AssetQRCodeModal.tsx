@@ -234,6 +234,7 @@ export function AssetQRCodeModal({ asset, onClose, onNavigateToRecord }: AssetQR
                 <table>
                   <tr><td class="label">PEA Number:</td><td class="value">${asset.peaNumber || 'N/A'}</td></tr>
                   <tr><td class="label">Voltage Level:</td><td class="value">${asset.voltageLevel || '115'} kV</td></tr>
+                  <tr><td class="label">Phase:</td><td class="value">${asset.phase || 'N/A'}</td></tr>
                   <tr><td class="label">Equipment Type:</td><td class="value">${asset.equipmentType || 'Underground Cable'}</td></tr>
                   <tr><td class="label">Location / City:</td><td class="value">${asset.city || 'PEA Region'}</td></tr>
                   <tr><td class="label">Health Score:</td><td class="value">${asset.healthScore || '100'}/100 (${asset.healthStatus || 'Green'})</td></tr>
@@ -344,6 +345,10 @@ export function AssetQRCodeModal({ asset, onClose, onNavigateToRecord }: AssetQR
             <div className="flex justify-between items-center border-b border-gray-200 pb-2">
               <span className="font-medium text-gray-500">Voltage Level:</span>
               <span className="font-bold text-purple-900 font-mono">{asset.voltageLevel || '115'} kV</span>
+            </div>
+            <div className="flex justify-between items-center border-b border-gray-200 pb-2">
+              <span className="font-medium text-gray-500">Phase:</span>
+              <span className="font-bold text-purple-900 font-mono">{asset.phase || 'N/A'}</span>
             </div>
             <div className="flex justify-between items-center border-b border-gray-200 pb-2">
               <span className="font-medium text-gray-500">City / Province:</span>

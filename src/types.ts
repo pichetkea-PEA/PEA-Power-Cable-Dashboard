@@ -54,6 +54,8 @@ export type PDResultType =
 
 export type HealthStatus = 'Green' | 'Yellow' | 'Orange' | 'Red';
 
+export type AssetPhase = 'A' | 'B' | 'C' | 'A1' | 'B1' | 'C1' | 'A2' | 'B2' | 'C2';
+
 export interface GeneralInformation {
   number: number;
   timestamp: string;
@@ -93,6 +95,7 @@ export interface GeneralInformation {
   assetValue?: string; // Col AF in Google Sheets, Col AD in uploaded CSV
   equipmentId: string; // Col AG in Google Sheets
   qrDocument?: string; // Col AH in Google Sheets - Link to online storage cloud for engineering documents
+  phase?: AssetPhase | string; // Col AI in Google Sheets - "A", "B", "C", "A1", "B1", "C1", "A2", "B2", "C2"
   source?: 'registration_suite' | 'asset_record' | 'batch_import' | 'manual' | 'option2_update' | 'manual_edit' | 'csv_upload' | string;
   registrationDate?: string;
   isEdited?: boolean;

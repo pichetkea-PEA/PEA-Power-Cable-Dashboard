@@ -296,6 +296,7 @@ export default function AssetSearchExport({
       'Landmark',
       'GPS Coordinates',
       'QR Engineering Document URL',
+      'Phase',
       'Health Score (/100)',
       'Health Status Classification',
       'Measured Surface Temp (°C)',
@@ -371,6 +372,7 @@ export default function AssetSearchExport({
         escapeVal(asset.landmark),
         escapeVal(asset.gps ? `${asset.gps.lat}, ${asset.gps.lng}` : ''),
         escapeVal(asset.qrDocument),
+        escapeVal(asset.phase),
         escapeVal(asset.healthScore ?? 100),
         escapeVal(asset.healthStatus ?? 'Green'),
         escapeVal(asset.surfaceTemperature ?? 'N/A'),
@@ -918,9 +920,16 @@ export default function AssetSearchExport({
                       </td>
 
                       <td className="py-3 px-3.5">
-                        <span className="text-[11px] font-bold text-purple-900 bg-purple-50 px-1.5 py-0.5 rounded-sm">
-                          {asset.voltageLevel ? `${asset.voltageLevel} kV` : '115 kV'}
-                        </span>
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <span className="text-[11px] font-bold text-purple-900 bg-purple-50 px-1.5 py-0.5 rounded-sm">
+                            {asset.voltageLevel ? `${asset.voltageLevel} kV` : '115 kV'}
+                          </span>
+                          {asset.phase && (
+                            <span className="text-[10px] font-bold text-indigo-800 bg-indigo-50 px-1.5 py-0.5 rounded-sm font-mono">
+                              Ph {asset.phase}
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[10px] text-gray-400 mt-0.5">
                           Yr: {asset.yearOfRegistration || 'N/A'}
                         </div>

@@ -25,7 +25,8 @@ import {
   getManufacturersForEquipmentType,
   getDefaultCountryForManufacturer,
   formatShortUrl,
-  getAssetArea
+  getAssetArea,
+  PHASE_OPTIONS
 } from '../utils/peaData';
 import { 
   fetchSheetsData, 
@@ -42,6 +43,7 @@ import {
 import { getSectorSpreadsheet, saveSectorSpreadsheet, saveCentralAssetsCache, sendAdminNotification } from '../utils/firestore';
 import { canUserUploadOrEdit } from '../utils/userManagement';
 import { RegistrationProgressModal } from './RegistrationProgressModal';
+import { processUploadedImageFile } from '../utils/imagePreview';
 import { logAssetActivity, deriveAssetArea, AssetActivityLog } from '../utils/auditLogger';
 
 function safeSetLocalStorage(key: string, value: string): void {
@@ -233,6 +235,7 @@ export default function AssetRecord({
       'Asset Value',
       'Equipment ID',
       'QR Document (Col AH)',
+      'Phase (Col AI)',
       'Health Score',
       'Health Status',
       'Latest Updated By',
@@ -283,6 +286,7 @@ export default function AssetRecord({
         escapeVal(asset.assetValue),
         escapeVal(asset.equipmentId),
         escapeVal(asset.qrDocument),
+        escapeVal(asset.phase),
         escapeVal(asset.healthScore),
         escapeVal(asset.healthStatus),
         escapeVal(asset.latestUpdatedBy),
@@ -574,6 +578,7 @@ export default function AssetRecord({
         if ((selectedAsset.operateId || '') !== (prevRevision.operateId || '')) fields.add('operateId');
         if ((selectedAsset.workOrder || '') !== (prevRevision.workOrder || '')) fields.add('workOrder');
         if ((selectedAsset.qrDocument || '') !== (prevRevision.qrDocument || '')) fields.add('qrDocument');
+        if ((selectedAsset.phase || '') !== (prevRevision.phase || '')) fields.add('phase');
         if (Number(selectedAsset.loadCurrent || 0) !== Number(prevRevision.loadCurrent || 0)) fields.add('loadCurrent');
         if (Number(selectedAsset.sheathCurrent || 0) !== Number(prevRevision.sheathCurrent || 0)) fields.add('sheathCurrent');
         if (Number(selectedAsset.surfaceTemperature || 0) !== Number(prevRevision.surfaceTemperature || 0)) fields.add('surfaceTemperature');
@@ -677,6 +682,7 @@ export default function AssetRecord({
   const [editSize, setEditSize] = useState<string>('400 sq.mm');
   const [editAssetValue, setEditAssetValue] = useState<string>('');
   const [editQrDocument, setEditQrDocument] = useState<string>('');
+  const [editPhase, setEditPhase] = useState<string>('');
   const [showAdvancedEdit, setShowAdvancedEdit] = useState<boolean>(false);
 
   // Online PD Amplitude
@@ -1020,6 +1026,7 @@ export default function AssetRecord({
     setEditSize(asset.size || '');
     setEditAssetValue(asset.assetValue || '');
     setEditQrDocument(asset.qrDocument || '');
+    setEditPhase(asset.phase || '');
 
     // Engineering
     setEditLoadCurrent(asset.loadCurrent?.toString() || '');
@@ -1041,21 +1048,27 @@ export default function AssetRecord({
   };
 
   // Image change handlers inside edit panel
-  const handleEditImageChange = (e: ChangeEvent<HTMLInputElement>, type: 'visual' | 'thermal') => {
+  const handleEditImageChange = async (e: ChangeEvent<HTMLInputElement>, type: 'visual' | 'thermal') => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onloadend = () => {
+    try {
+      const processed = await processUploadedImageFile(file);
+      if (type === 'visual') {
+        setVisualFile(processed.file);
+        setVisualPreview(processed.previewUrl);
+      } else {
+        setThermalFile(processed.file);
+        setThermalPreview(processed.previewUrl);
+      }
+    } catch {
       if (type === 'visual') {
         setVisualFile(file);
-        setVisualPreview(reader.result as string);
       } else {
         setThermalFile(file);
-        setThermalPreview(reader.result as string);
       }
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   // Trigger custom AI Integrity analysis
@@ -1283,7 +1296,8 @@ export default function AssetRecord({
         tanDelta: editTanDelta,
         visualPictureUrl: finalVisualUrl || visualPreview,
         thermalImageUrl: finalThermalUrl || thermalPreview,
-        qrDocument: (editQrDocument || '').trim()
+        qrDocument: (editQrDocument || '').trim(),
+        phase: (editPhase || '').trim()
       };
 
       // Compute dynamic health metrics
@@ -1322,7 +1336,7 @@ export default function AssetRecord({
             editCostCenter || 'N/A', editGistag || 'N/A', editClass || 'N/A', editContractNumber || 'N/A',
             editFeeder || 'N/A', editSubstationId || 'N/A', editOperateId || 'N/A', editSerialNumber || 'N/A',
             editModel || 'N/A', editWorkOrder || 'N/A', editSize || 'N/A', editAssetValue || 'N/A',
-            updatedEquipmentId, (editQrDocument || '').trim()
+            updatedEquipmentId, (editQrDocument || '').trim(), (editPhase || '').trim()
           ];
 
           const engineeringRow = [
@@ -1338,7 +1352,7 @@ export default function AssetRecord({
             finalVisualUrl, finalThermalUrl
           ];
 
-          await updateSheetRow(activeToken, targetSpreadsheetId, 'General Information', genRowIndex, generalRow, 'A:AH');
+          await updateSheetRow(activeToken, targetSpreadsheetId, 'General Information', genRowIndex, generalRow, 'A:AI');
           if (engRowIndex !== -1) {
             await updateSheetRow(activeToken, targetSpreadsheetId, 'Engineering Information', engRowIndex, engineeringRow, 'A:L');
           } else {
@@ -1546,7 +1560,7 @@ export default function AssetRecord({
         editCostCenter || 'N/A', editGistag || 'N/A', editClass || 'N/A', editContractNumber || 'N/A',
         editFeeder || 'N/A', editSubstationId || 'N/A', editOperateId || 'N/A', editSerialNumber || 'N/A',
         editModel || 'N/A', editWorkOrder || 'N/A', editSize || 'N/A', editAssetValue || 'N/A',
-        updatedEquipmentId, (editQrDocument || '').trim()
+        updatedEquipmentId, (editQrDocument || '').trim(), (editPhase || '').trim()
       ];
 
       const engineeringRow = [
@@ -1609,7 +1623,8 @@ export default function AssetRecord({
         tanDelta: editTanDelta,
         visualPictureUrl: finalVisualUrl || visualPreview,
         thermalImageUrl: finalThermalUrl || thermalPreview,
-        qrDocument: (editQrDocument || '').trim()
+        qrDocument: (editQrDocument || '').trim(),
+        phase: (editPhase || '').trim()
       };
 
       const { score, status } = calculateHealth({
@@ -2295,18 +2310,35 @@ export default function AssetRecord({
                       </div>
                     </div>
 
-                    <div className="flex flex-col">
-                      {renderFieldLabel('Equipment Type', 'equipmentType')}
-                      <select
-                        value={editEqType}
-                        onChange={e => setEditEqType(e.target.value as EquipmentType)}
-                        disabled={!isEditing}
-                        className={getInputClassName('equipmentType', true)}
-                      >
-                        {getAvailableEquipmentTypes(editVoltage || '115').map(t => (
-                          <option key={t} value={t}>{t}</option>
-                        ))}
-                      </select>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="flex flex-col">
+                        {renderFieldLabel('Equipment Type', 'equipmentType')}
+                        <select
+                          value={editEqType}
+                          onChange={e => setEditEqType(e.target.value as EquipmentType)}
+                          disabled={!isEditing}
+                          className={getInputClassName('equipmentType', true)}
+                        >
+                          {getAvailableEquipmentTypes(editVoltage || '115').map(t => (
+                            <option key={t} value={t}>{t}</option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex flex-col">
+                        {renderFieldLabel('Phase', 'phase', 'Col AI')}
+                        <select
+                          value={editPhase}
+                          onChange={e => setEditPhase(e.target.value)}
+                          disabled={!isEditing}
+                          className={getInputClassName('phase', true)}
+                        >
+                          <option value="">-- Select Phase --</option>
+                          {PHASE_OPTIONS.map(p => (
+                            <option key={p} value={p}>{p}</option>
+                          ))}
+                        </select>
+                      </div>
                     </div>
 
                     <div className="flex flex-col">
@@ -2870,7 +2902,7 @@ export default function AssetRecord({
                       {isEditing && (
                         <input
                           type="file"
-                          accept="image/*"
+                          accept="image/*,.heic,.heif"
                           onChange={e => handleEditImageChange(e, 'visual')}
                           className="text-[10px] text-gray-500 file:mr-3 file:py-1 file:px-2.5 file:rounded-md file:border-0 file:text-[10px] file:font-bold file:bg-purple-50 file:text-purple-700 hover:file:bg-purple-100 animate-fadeIn mt-1.5"
                         />
@@ -2920,7 +2952,7 @@ export default function AssetRecord({
                       {isEditing && (
                         <input
                           type="file"
-                          accept="image/*"
+                          accept="image/*,.heic,.heif"
                           onChange={e => handleEditImageChange(e, 'thermal')}
                           className="text-[10px] text-gray-500 file:mr-3 file:py-1 file:px-2.5 file:rounded-md file:border-0 file:text-[10px] file:font-bold file:bg-purple-50 file:text-purple-700 hover:file:bg-purple-100 animate-fadeIn mt-1.5"
                         />

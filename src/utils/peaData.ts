@@ -18,6 +18,15 @@ export const PEA_AREAS = [
   'S1', 'S2', 'S3'
 ] as const;
 
+export const PHASE_OPTIONS = ['A', 'B', 'C', 'A1', 'B1', 'C1', 'A2', 'B2', 'C2'] as const;
+
+export function normalizePhaseValue(raw?: string | null): string {
+  const cleaned = String(raw || '').trim().toUpperCase().replace(/^PHASE\s*/i, '');
+  if (!cleaned) return '';
+  if ((PHASE_OPTIONS as readonly string[]).includes(cleaned)) return cleaned;
+  return '';
+}
+
 export const PEA_AREA_NAMES: Record<string, string> = {
   ALL: 'All Areas (National)',
   N1: 'Northern Area 1 (Chiang Mai)',

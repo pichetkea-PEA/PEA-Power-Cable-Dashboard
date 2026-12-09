@@ -15,7 +15,7 @@ import {
   clearAllNotifications
 } from "./utils/firestore";
 import { collection, doc, getDocFromServer, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
-import { fetchSheetsData, autoDiscoverAndSync, createSheetsTemplate, migrateAll12GoogleSheetsEquipmentIds, scanRegionalSheetsAssetCounts, syncAll12SheetsTab4FromTab1, getEffectiveGoogleToken, ensureManagersHaveEditorAccess } from './utils/googleSheets';
+import { fetchSheetsData, autoDiscoverAndSync, createSheetsTemplate, migrateAll12GoogleSheetsEquipmentIds, scanRegionalSheetsAssetCounts, syncAll12SheetsTab4FromTab1, getEffectiveGoogleToken, ensureManagersHaveEditorAccess, ensurePhaseColumnInAll12Sheets } from './utils/googleSheets';
 import AssetLoadingModal, { RegionalSheetStatus } from './components/AssetLoadingModal';
 import { clearAll12SheetsPdDiagnosticData } from './utils/googleSheets';
 import { getBangkokTimestamp } from './utils/dateUtils';
@@ -1042,6 +1042,13 @@ export default function App() {
           syncAll12SheetsTab4FromTab1(activeToken).catch(err => {
             console.warn("Background Tab 4 auto-sync notice:", err);
           });
+          if (typeof sessionStorage !== 'undefined' && !sessionStorage.getItem('pea_phase_col_ai_ensured_v1')) {
+            sessionStorage.setItem('pea_phase_col_ai_ensured_v1', '1');
+            ensurePhaseColumnInAll12Sheets(activeToken, uniqueIds).catch(err => {
+              sessionStorage.removeItem('pea_phase_col_ai_ensured_v1');
+              console.warn("Background Phase Column AI ensure notice:", err);
+            });
+          }
         }
 
         if (isRegionalOnly && targetArea) {

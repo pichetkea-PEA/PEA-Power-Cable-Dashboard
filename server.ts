@@ -2181,6 +2181,216 @@ app.post('/api/sheets/remove-engineering-col-m', async (req, res) => {
   }
 });
 
+// Ensure Column AI ("Phase") and its 9 dropdown options exist on Tab 1 ("General Information") across all 12 regional Google Sheets
+app.post('/api/sheets/ensure-general-phase-col-ai', async (req, res) => {
+  const authCheck = await verifyAuthorizedUploader(req, false);
+  if (!authCheck.authorized) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  const PHASE_VALUES = ['A', 'B', 'C', 'A1', 'B1', 'C1', 'A2', 'B2', 'C2'];
+
+  try {
+    const { spreadsheetIds: bodyIds, token: clientToken } = req.body || {};
+    const idSet = new Set<string>();
+    if (Array.isArray(bodyIds)) {
+      bodyIds.forEach((raw: any) => {
+        const clean = normalizeSpreadsheetId(raw);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const centralConfig = await fetchFirestoreDocument('admin_central_db', 'config');
+    if (centralConfig?.spreadsheetsByArea && typeof centralConfig.spreadsheetsByArea === 'object') {
+      Object.values(centralConfig.spreadsheetsByArea).forEach((id: any) => {
+        const clean = normalizeSpreadsheetId(id);
+        if (clean) idSet.add(clean);
+      });
+    }
+    if (Array.isArray(centralConfig?.spreadsheetIds)) {
+      centralConfig.spreadsheetIds.forEach((id: any) => {
+        const clean = normalizeSpreadsheetId(id);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const allAreas = ['N1', 'N2', 'N3', 'C1', 'C2', 'C3', 'S1', 'S2', 'S3', 'NE1', 'NE2', 'NE3'];
+    await Promise.all(
+      allAreas.map(async (area) => {
+        const secDoc = await fetchFirestoreDocument('sector_spreadsheets', area);
+        const clean = normalizeSpreadsheetId(secDoc?.spreadsheetId);
+        if (clean) idSet.add(clean);
+      })
+    );
+
+    const targetIds = Array.from(idSet);
+    if (targetIds.length === 0) {
+      res.status(400).json({ success: false, error: 'No regional spreadsheet IDs found to update.' });
+      return;
+    }
+
+    const results: {
+      spreadsheetId: string;
+      title: string;
+      status: 'updated' | 'already_present' | 'error';
+      message?: string;
+    }[] = [];
+
+    for (const spId of targetIds) {
+      let spTitle = spId;
+      let sheetResult: { status: 'updated' | 'already_present' | 'error'; message?: string } = {
+        status: 'error',
+        message: 'Unknown error'
+      };
+
+      const writeOutcome = await executeSheetsWriteWithFallback(
+        clientToken,
+        `ensure Phase column AI on ${spId}`,
+        async (effectiveToken) => {
+          await autoHealSheetGrid(spId, effectiveToken, 46);
+
+          const metaRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}?fields=properties.title,sheets.properties`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          const metaData = await metaRes.json().catch(() => ({}));
+          if (!metaRes.ok) {
+            return { googleRes: metaRes, data: metaData };
+          }
+
+          spTitle = metaData?.properties?.title || spId;
+          const sheets = metaData?.sheets || [];
+          const genSheet = sheets.find((s: any) => {
+            const t = String(s?.properties?.title || '').toLowerCase().trim();
+            return t.includes('general') || t === 'sheet1';
+          });
+
+          if (!genSheet?.properties) {
+            sheetResult = { status: 'error', message: 'General Information tab not found' };
+            return { googleRes: metaRes, data: { skipped: true } };
+          }
+
+          const genTitle = genSheet.properties.title;
+          const genSheetId = genSheet.properties.sheetId;
+          const hdrRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!A1:AZ1`)}`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          const hdrData = await hdrRes.json().catch(() => ({}));
+          if (!hdrRes.ok) {
+            return { googleRes: hdrRes, data: hdrData };
+          }
+
+          const headers: string[] = hdrData?.values?.[0] || [];
+          const existingPhaseIdx = headers.findIndex(
+            (h) => String(h || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '') === 'phase'
+          );
+          const targetColIdx = existingPhaseIdx !== -1 ? existingPhaseIdx : 34; // Column AI (0-indexed 34)
+          const colLetter = targetColIdx === 34 ? 'AI' : String.fromCharCode(65 + Math.floor(targetColIdx / 26) - 1) + String.fromCharCode(65 + (targetColIdx % 26));
+
+          let headerWritten = false;
+          if (existingPhaseIdx === -1) {
+            const currentAiCell = String(headers[34] || '').trim();
+            if (!currentAiCell) {
+              const putHdrRes = await fetch(
+                `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!AI1`)}?valueInputOption=USER_ENTERED`,
+                {
+                  method: 'PUT',
+                  headers: {
+                    Authorization: `Bearer ${effectiveToken}`,
+                    'Content-Type': 'application/json'
+                  },
+                  body: JSON.stringify({
+                    range: `'${genTitle}'!AI1`,
+                    majorDimension: 'ROWS',
+                    values: [['Phase']]
+                  })
+                }
+              );
+              const putHdrData = await putHdrRes.json().catch(() => ({}));
+              if (!putHdrRes.ok) {
+                return { googleRes: putHdrRes, data: putHdrData };
+              }
+              headerWritten = true;
+            }
+          }
+
+          // Apply Data Validation dropdown list on Column AI (or matched Phase column) rows 2+
+          const valRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${effectiveToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                requests: [
+                  {
+                    setDataValidation: {
+                      range: {
+                        sheetId: genSheetId,
+                        startRowIndex: 1,
+                        startColumnIndex: targetColIdx,
+                        endColumnIndex: targetColIdx + 1
+                      },
+                      rule: {
+                        condition: {
+                          type: 'ONE_OF_LIST',
+                          values: PHASE_VALUES.map((v) => ({ userEnteredValue: v }))
+                        },
+                        showCustomUi: true,
+                        strict: false
+                      }
+                    }
+                  }
+                ]
+              })
+            }
+          );
+          const valData = await valRes.json().catch(() => ({}));
+          if (!valRes.ok) {
+            return { googleRes: valRes, data: valData };
+          }
+
+          sheetResult = headerWritten
+            ? { status: 'updated', message: `Added "Phase" header & dropdown validation to ${colLetter}` }
+            : { status: 'already_present', message: `Verified "Phase" header & dropdown validation at ${colLetter}` };
+          return { googleRes: valRes, data: valData };
+        }
+      );
+
+      if (!writeOutcome.ok) {
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          status: 'error',
+          message: writeOutcome.errorMessage || `HTTP ${writeOutcome.status}`
+        });
+      } else {
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          ...sheetResult
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      totalChecked: results.length,
+      updatedCount: results.filter((r) => r.status === 'updated').length,
+      alreadyPresentCount: results.filter((r) => r.status === 'already_present').length,
+      failedCount: results.filter((r) => r.status === 'error').length,
+      results
+    });
+  } catch (err: any) {
+    console.error('[Ensure General Phase Col AI Exception]:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to ensure Column AI Phase across sheets' });
+  }
+});
+
 // Google Sheets Data Proxy endpoint (for credential login & unauthenticated fetch)
 app.get('/api/sheets/data', async (req, res) => {
   const spreadsheetId = normalizeSpreadsheetId(req.query.spreadsheetId as string);

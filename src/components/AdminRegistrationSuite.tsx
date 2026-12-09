@@ -33,7 +33,9 @@ import {
   validateCsvProductionMonth,
   validateAndTransformCsvRegistrationYear,
   validateAndTransformCsvInstallationDate,
-  evaluateCsvRecordIntegrity
+  evaluateCsvRecordIntegrity,
+  PHASE_OPTIONS,
+  normalizePhaseValue
 } from '../utils/peaData';
 import { 
   ShieldAlert, 
@@ -779,6 +781,7 @@ export default function AdminRegistrationSuite({
     { csvIdx: 28, sheetColIdx: 23, label: 'Contract Number', dbField: 'contractNumber', getDbVal: (a: CableAsset) => a.contractNumber },
     { csvIdx: 29, sheetColIdx: 31, label: 'Asset Value', dbField: 'assetValue', getDbVal: (a: CableAsset) => a.assetValue },
     { csvIdx: 31, sheetColIdx: 33, label: 'QR Document', dbField: 'qrDocument', getDbVal: (a: CableAsset) => a.qrDocument },
+    { csvIdx: 32, sheetColIdx: 34, label: 'Phase', dbField: 'phase', getDbVal: (a: CableAsset) => a.phase },
   ];
 
   const normalizeCompareVal = (val?: string | null): string => {
@@ -801,7 +804,8 @@ export default function AdminRegistrationSuite({
   };
 
   const evaluateCsvRegistrationScenarios = (
-    dataRows: string[][]
+    dataRows: string[][],
+    headerRow?: string[]
   ): {
     uniquePeaRows: { rowNum: number; csvRowIndex: number; row: string[]; pea: string }[];
     scenario1Rows: any[];
@@ -891,8 +895,14 @@ export default function AdminRegistrationSuite({
         });
       }
 
+      const headerPhaseIdx = headerRow
+        ? headerRow.findIndex(h => String(h || '').trim().toLowerCase() === 'phase')
+        : -1;
+
       for (const col of COMPARISON_COLUMNS) {
-        const csvVal = (row[col.csvIdx] || '').trim();
+        const effectiveIdx = col.dbField === 'phase' && headerPhaseIdx >= 0 ? headerPhaseIdx : col.csvIdx;
+        const rawCsvVal = (row[effectiveIdx] || '').trim();
+        const csvVal = col.dbField === 'phase' ? normalizePhaseValue(rawCsvVal) : rawCsvVal;
         const dbVal = String(col.getDbVal(matchAsset) || '').trim();
 
         if (!csvVal || BLANK_IDENTIFIERS_SET.has(csvVal.toLowerCase())) {
@@ -1026,7 +1036,7 @@ export default function AdminRegistrationSuite({
 
     try {
       // 1. Cross-check for difference values between each column of input CSV and database
-      const scenarioAnalysis = evaluateCsvRegistrationScenarios(dataRows);
+      const scenarioAnalysis = evaluateCsvRegistrationScenarios(dataRows, headerRow);
 
       // Case 1: If no duplicated PEA number has found in database this will mark as a new asset registration.
       // A normal process for new asset register shall be commenced.
@@ -1226,14 +1236,15 @@ export default function AdminRegistrationSuite({
           getValForSheetCol(30, existing.size || ''),
           getValForSheetCol(31, existing.assetValue || ''),
           existing.equipmentId || '',
-          getValForSheetCol(33, existing.qrDocument || '')
+          getValForSheetCol(33, existing.qrDocument || ''),
+          getValForSheetCol(34, existing.phase || '')
         ];
 
         if (!batchUpdatesBySheet[match.spreadsheetId]) {
           batchUpdatesBySheet[match.spreadsheetId] = [];
         }
         batchUpdatesBySheet[match.spreadsheetId].push({
-          range: `'General Information'!A${match.rowIndex}:AH${match.rowIndex}`,
+          range: `'General Information'!A${match.rowIndex}:AI${match.rowIndex}`,
           values: [fullRowValues]
         });
 
@@ -2202,6 +2213,9 @@ export default function AdminRegistrationSuite({
         const assetValue = (cols[29] || '').trim(); // Col AD
         const inputEqId = (cols[30] || '').trim(); // Col AE (Equipment ID)
         const qrDocument = (cols[31] || '').trim(); // Col AF (QR Document)
+        const phaseHeaderIdx1 = sourceRows[0]?.findIndex(h => String(h || '').trim().toLowerCase() === 'phase') ?? -1;
+        const rawPhase = ((phaseHeaderIdx1 >= 0 ? cols[phaseHeaderIdx1] : cols[32]) || '').trim();
+        const phase = normalizePhaseValue(rawPhase);
 
         // Data Integrity Checks & Auto-Transformations (8 Rules)
         const areaCheck = validateCsvPeaArea(rawArea);
@@ -2300,7 +2314,8 @@ export default function AdminRegistrationSuite({
           workOrder,
           yearOfRegistration,
           assetValue,
-          qrDocument
+          qrDocument,
+          phase
         });
       }
 
@@ -2352,6 +2367,14 @@ export default function AdminRegistrationSuite({
       if (headers.length > 30 && (!headers[30] || headers[30].trim() === '' || headers[30].trim().toLowerCase() === 'individual id')) {
         headers[30] = 'Equipment ID';
       }
+      let phaseHeaderIdxOut = headers.findIndex(h => String(h || '').trim().toLowerCase() === 'phase');
+      const hasAnyPhaseInReview = reviewList.some(r => Boolean(r?.phase));
+      if (phaseHeaderIdxOut === -1 && hasAnyPhaseInReview) {
+        while (headers.length <= 31) headers.push('');
+        if (!headers[31]) headers[31] = 'QR Document';
+        headers[32] = 'Phase';
+        phaseHeaderIdxOut = 32;
+      }
 
       csvLines.push(headers.map(h => `"${(h || '').toString().replace(/"/g, '""')}"`).join(','));
 
@@ -2377,6 +2400,10 @@ export default function AdminRegistrationSuite({
             while (newRow.length <= 30) newRow.push('');
             newRow[30] = rec.equipmentId; // Column AE (Equipment ID)
           }
+          if (phaseHeaderIdxOut >= 0) {
+            while (newRow.length <= phaseHeaderIdxOut) newRow.push('');
+            newRow[phaseHeaderIdxOut] = rec.phase || newRow[phaseHeaderIdxOut] || '';
+          }
         }
         csvLines.push(newRow.map(cell => `"${(cell || '').toString().replace(/"/g, '""')}"`).join(','));
       });
@@ -2390,7 +2417,9 @@ export default function AdminRegistrationSuite({
         'Feeder', 'Landmark Location', 'Installation Date', 'WBS', 'Work Order',
         'Business Type', 'Cost Center', 'GISTAG', 'Class', 'Contract Number',
         'Asset Value', // Column AD (Index 29)
-        'Equipment ID' // Column AE (Index 30)
+        'Equipment ID', // Column AE (Index 30)
+        'QR Document', // Column AF (Index 31)
+        'Phase' // Index 32
       ];
       csvLines.push(headers.map(h => `"${h}"`).join(','));
 
@@ -2404,7 +2433,9 @@ export default function AdminRegistrationSuite({
           rec.feeder, rec.landmark, rec.installationDate, rec.wbs, rec.workOrder,
           rec.businessType, rec.costCenter, rec.gistag, rec.class, rec.contractNumber,
           rec.assetValue || '', // Column AD (Index 29)
-          rec.equipmentId || '' // Column AE (Index 30)
+          rec.equipmentId || '', // Column AE (Index 30)
+          rec.qrDocument || '', // Column AF (Index 31)
+          rec.phase || '' // Index 32
         ];
         csvLines.push(row.map(cell => `"${(cell || '').toString().replace(/"/g, '""')}"`).join(','));
       });
@@ -2934,7 +2965,8 @@ export default function AdminRegistrationSuite({
             rec.size,
             rec.assetValue || '',
             rec.equipmentId,
-            rec.qrDocument || ''
+            rec.qrDocument || '',
+            rec.phase || ''
           ];
           generalRowsBatch.push(genRow);
 
@@ -2995,6 +3027,7 @@ export default function AdminRegistrationSuite({
             assetValue: rec.assetValue || '',
             equipmentId: rec.equipmentId || '',
             qrDocument: rec.qrDocument || '',
+            phase: rec.phase || '',
             healthScore: 100,
             healthStatus: 'Green',
             spreadsheetId: currentSpId !== 'local_sheet' ? currentSpId : undefined,
@@ -3166,6 +3199,9 @@ export default function AdminRegistrationSuite({
         const assetValue = (cols[29] || '').trim(); // Col AD
         const inputEqId = (cols[30] || '').trim(); // Col AE (Equipment ID)
         const qrDocument = (cols[31] || '').trim(); // Col AF (QR Document)
+        const phaseHeaderIdx2 = rowsToUse[0]?.findIndex(h => String(h || '').trim().toLowerCase() === 'phase') ?? -1;
+        const rawPhase = ((phaseHeaderIdx2 >= 0 ? cols[phaseHeaderIdx2] : cols[32]) || '').trim();
+        const phase = normalizePhaseValue(rawPhase);
 
         // Data Integrity Checks & Auto-Transformations (8 Rules)
         const areaCheck = validateCsvPeaArea(rawArea);
@@ -3256,7 +3292,8 @@ export default function AdminRegistrationSuite({
           workOrder,
           yearOfRegistration,
           assetValue,
-          qrDocument
+          qrDocument,
+          phase
         });
       }
 
@@ -3316,6 +3353,8 @@ export default function AdminRegistrationSuite({
         const yearOfRegistration = cols[16] || String(new Date().getFullYear());
         const inputEqId = cols[30] || '';
         const qrDocument = cols[31] || '';
+        const phaseHeaderIdxFallback = csvParsedRows[0]?.findIndex(h => String(h || '').trim().toLowerCase() === 'phase') ?? -1;
+        const phase = normalizePhaseValue(((phaseHeaderIdxFallback >= 0 ? cols[phaseHeaderIdxFallback] : cols[32]) || '').trim());
 
         const volt = normalizeVoltageLevel(rawVolt, rawEqType);
         const eqType = normalizeEquipmentType(rawEqType, '', '', volt);
@@ -3353,7 +3392,8 @@ export default function AdminRegistrationSuite({
           voltageLevel: rawVolt,
           equipmentType: rawEqType,
           manufacturer: cols[12] || '',
-          qrDocument
+          qrDocument,
+          phase
         };
       });
 
@@ -3390,13 +3430,14 @@ export default function AdminRegistrationSuite({
 
       // Phase 1: Validate all items in memory and group them by spreadsheetId
       const batchUpdatesBySheet: { [spreadsheetId: string]: { range: string; values: any[][] }[] } = {};
-      const assetsToUpdateInMemory: { targetEqId: string; targetPea: string; newAds: string; newAa: string; newQr: string }[] = [];
+      const assetsToUpdateInMemory: { targetEqId: string; targetPea: string; newAds: string; newAa: string; newQr: string; newPhase: string }[] = [];
 
       for (let i = 0; i < listToProcess.length; i++) {
         const item = listToProcess[i];
         const newAds = item.adsNumber || '';
         const newAa = item.assetNumber || '';
         const newQr = item.qrDocument !== undefined ? item.qrDocument : '';
+        const newPhase = item.phase !== undefined ? item.phase : '';
         const targetPea = (item.peaNumber || '').trim();
         // Only use explicit inputEquipmentId / Column AE from uploaded CSV when searching by Equipment ID!
         const targetEqId = (item.inputEquipmentId || '').trim();
@@ -3484,6 +3525,7 @@ export default function AdminRegistrationSuite({
           const updatedAds = newAds ? newAds : (existing.assetNumber || '');
           const updatedAa = newAa ? newAa : (existing.adsNumber || '');
           const updatedQr = newQr ? newQr : (existing.qrDocument || '');
+          const updatedPhase = newPhase ? newPhase : (existing.phase || '');
 
           const fullRowValues = [
             existing.number,
@@ -3519,19 +3561,20 @@ export default function AdminRegistrationSuite({
             existing.size || '',
             existing.assetValue || '',
             existing.equipmentId || '',
-            updatedQr
+            updatedQr,
+            updatedPhase
           ];
 
           if (!batchUpdatesBySheet[match.spreadsheetId]) {
             batchUpdatesBySheet[match.spreadsheetId] = [];
           }
           batchUpdatesBySheet[match.spreadsheetId].push({
-            range: `'General Information'!A${match.rowIndex}:AH${match.rowIndex}`,
+            range: `'General Information'!A${match.rowIndex}:AI${match.rowIndex}`,
             values: [fullRowValues]
           });
         }
 
-        assetsToUpdateInMemory.push({ targetEqId, targetPea, newAds, newAa, newQr });
+        assetsToUpdateInMemory.push({ targetEqId, targetPea, newAds, newAa, newQr, newPhase });
       }
 
       // Phase 2: Execute batch updates grouped by spreadsheetId
@@ -3555,7 +3598,7 @@ export default function AdminRegistrationSuite({
       const bangkokEditTime = getBangkokTimestamp();
       const editorName = user?.name || user?.email || operatorName || 'Option 2 Update';
 
-      assetsToUpdateInMemory.forEach(({ targetEqId, targetPea, newAds, newAa, newQr }) => {
+      assetsToUpdateInMemory.forEach(({ targetEqId, targetPea, newAds, newAa, newQr, newPhase }) => {
         if (assets && assets.length > 0) {
           const targetIndex = assets.findIndex(ast => {
             if (targetPea) {
@@ -3570,6 +3613,7 @@ export default function AdminRegistrationSuite({
             if (newAds) targetAsset.assetNumber = newAds;
             if (newAa) targetAsset.adsNumber = newAa;
             if (newQr) targetAsset.qrDocument = newQr;
+            if (newPhase) targetAsset.phase = newPhase;
             targetAsset.latestUpdatedAt = bangkokEditTime;
             targetAsset.latestUpdatedBy = editorName;
             targetAsset.isEdited = true;
@@ -3577,6 +3621,7 @@ export default function AdminRegistrationSuite({
 
             const changedList = ['Equipment Number ADS', 'Account Asset Number (AA)'];
             if (newQr) changedList.push('QR Document');
+            if (newPhase) changedList.push('Phase');
 
             // Log activity as Part 2: Asset Change & Edit for existing asset
             logAssetActivity({
@@ -3856,10 +3901,11 @@ export default function AdminRegistrationSuite({
             editingAsset.size || 'N/A',
             editingAsset.assetValue || 'N/A',
             updatedEquipmentId,
-            editingAsset.qrDocument || ''
+            editingAsset.qrDocument || '',
+            editingAsset.phase || ''
           ];
 
-          await updateSheetRow(activeToken, targetSheetId, 'General Information', mappings.genRowIndex, generalRow, 'A:AH');
+          await updateSheetRow(activeToken, targetSheetId, 'General Information', mappings.genRowIndex, generalRow, 'A:AI');
           
           // Update engineering row if present
           if (mappings.engRowIndex > 0) {
@@ -4661,7 +4707,9 @@ export default function AdminRegistrationSuite({
                                 {/* 30. Asset Value (Col AD) */}
                                 <div><span className="text-gray-400 font-semibold block">30. Asset Value (Col AD):</span> <span className="font-bold text-emerald-700 font-mono">{rec.assetValue || '[Blank]'}</span></div>
                                 {/* 31. QR Document (Col AF) */}
-                                <div className="col-span-1 sm:col-span-2 md:col-span-3"><span className="text-gray-400 font-semibold block">31. QR Document (Col AF):</span> <span className="font-bold text-blue-700 truncate block">{rec.qrDocument || '[Blank]'}</span></div>
+                                <div className="col-span-1 sm:col-span-2"><span className="text-gray-400 font-semibold block">31. QR Document (Col AF):</span> <span className="font-bold text-blue-700 truncate block">{rec.qrDocument || '[Blank]'}</span></div>
+                                {/* 32. Phase (Col AI) */}
+                                <div><span className="text-gray-400 font-semibold block">32. Phase (Col AI):</span> <span className="font-bold font-mono text-purple-800">{rec.phase || '[Blank]'}</span></div>
                               </div>
                             </div>
                           );
@@ -5194,7 +5242,9 @@ export default function AdminRegistrationSuite({
                                 {/* 30. Asset Value (Col AD) */}
                                 <div><span className="text-gray-400 font-semibold block">30. Asset Value (Col AD):</span> <span className="font-bold text-emerald-700 font-mono">{rec.assetValue || '[Blank]'}</span></div>
                                 {/* 31. QR Document (Col AF) */}
-                                <div className="col-span-1 sm:col-span-2 md:col-span-3"><span className="text-gray-400 font-semibold block">31. QR Document (Col AF):</span> <span className="font-bold text-blue-700 truncate block">{rec.qrDocument || '[Blank]'}</span></div>
+                                <div className="col-span-1 sm:col-span-2"><span className="text-gray-400 font-semibold block">31. QR Document (Col AF):</span> <span className="font-bold text-blue-700 truncate block">{rec.qrDocument || '[Blank]'}</span></div>
+                                {/* 32. Phase (Col AI) */}
+                                <div><span className="text-gray-400 font-semibold block">32. Phase (Col AI):</span> <span className="font-bold font-mono text-purple-800">{rec.phase || '[Blank]'}</span></div>
                               </div>
                             </div>
                           );
@@ -5927,7 +5977,7 @@ export default function AdminRegistrationSuite({
                 />
               </div>
 
-              <div className="flex flex-col gap-1 col-span-1 sm:col-span-2">
+              <div className="flex flex-col gap-1">
                 <label className="text-[9px] font-bold text-blue-600 uppercase">32. QR Document URL (Col AF)</label>
                 <input
                   type="text"
@@ -5936,6 +5986,20 @@ export default function AdminRegistrationSuite({
                   placeholder="e.g. https://drive.google.com/..."
                   className="w-full bg-blue-50/50 border border-blue-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-blue-600 focus:bg-white"
                 />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-[9px] font-bold text-purple-700 uppercase">33. Phase (Col AI)</label>
+                <select
+                  value={editingOption1Item.data.phase || ''}
+                  onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, phase: e.target.value } })}
+                  className="w-full bg-purple-50/50 border border-purple-200 rounded-lg py-1.5 px-3 font-semibold text-purple-900 focus:outline-hidden focus:border-purple-600 focus:bg-white"
+                >
+                  <option value="">-- Select Phase --</option>
+                  {PHASE_OPTIONS.map(p => (
+                    <option key={p} value={p}>{p}</option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -6096,7 +6160,7 @@ export default function AdminRegistrationSuite({
                 />
               </div>
 
-              <div className="flex flex-col gap-1 col-span-1 sm:col-span-2">
+              <div className="flex flex-col gap-1">
                 <label className="text-[9px] font-bold text-blue-600 uppercase">12. QR Document URL (Col AF)</label>
                 <input
                   type="text"
@@ -6105,6 +6169,20 @@ export default function AdminRegistrationSuite({
                   placeholder="e.g. https://drive.google.com/..."
                   className="w-full bg-blue-50/50 border border-blue-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-blue-600 focus:bg-white"
                 />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="text-[9px] font-bold text-purple-700 uppercase">13. Phase (Col AI)</label>
+                <select
+                  value={editingOption2Item.data.phase || ''}
+                  onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, phase: e.target.value } })}
+                  className="w-full bg-purple-50/50 border border-purple-200 rounded-lg py-1.5 px-3 font-semibold text-purple-900 focus:outline-hidden focus:border-purple-600 focus:bg-white"
+                >
+                  <option value="">-- Select Phase --</option>
+                  {PHASE_OPTIONS.map(p => (
+                    <option key={p} value={p}>{p}</option>
+                  ))}
+                </select>
               </div>
             </div>
 

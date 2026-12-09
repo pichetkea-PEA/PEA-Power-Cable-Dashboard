@@ -39,7 +39,8 @@ import {
   getDefaultCountryForManufacturer,
   getAreaFromCity,
   parseEquipmentIdDetails,
-  CITY_ABBREVIATION_TO_NAME
+  CITY_ABBREVIATION_TO_NAME,
+  PHASE_OPTIONS
 } from '../utils/peaData';
 import { getBangkokTimestamp, formatSubmissionFolderName, getLatestAssetsByEquipmentId } from '../utils/dateUtils';
 import { 
@@ -69,6 +70,7 @@ import {
   downloadPrpdCsvTemplate, 
   downloadPrpdJsonTemplate 
 } from '../utils/prpdTemplates';
+import { processUploadedImageFile } from '../utils/imagePreview';
 import { 
   Check, 
   ArrowRight, 
@@ -163,6 +165,7 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
   const [size, setSize] = useState<string>('');
   const [assetValue, setAssetValue] = useState<string>('');
   const [qrDocument, setQrDocument] = useState<string>('');
+  const [phase, setPhase] = useState<string>('');
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
 
   // Page 2: Engineering Info
@@ -180,6 +183,10 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
   const [thermalFile, setThermalFile] = useState<File | null>(null);
   const [visualPreview, setVisualPreview] = useState<string>('');
   const [thermalPreview, setThermalPreview] = useState<string>('');
+  const [isProcessingVisual, setIsProcessingVisual] = useState<boolean>(false);
+  const [isProcessingThermal, setIsProcessingThermal] = useState<boolean>(false);
+  const [visualPreviewNotice, setVisualPreviewNotice] = useState<string>('');
+  const [thermalPreviewNotice, setThermalPreviewNotice] = useState<string>('');
 
   // Step 4: Online Measurement (Columns K to Q in Google Sheet Tab 4)
   const [onlinePrpdFile, setOnlinePrpdFile] = useState<File | null>(null);
@@ -389,22 +396,53 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
     });
   }, [selectedAsset, selectedArea, voltage, regYear, locationType, eqType, city, peaNumber, assets]);
 
-  // Image preview handlers for Step 3
-  const handleImageChange = (e: ChangeEvent<HTMLInputElement>, type: 'visual' | 'thermal') => {
+  // Image preview handlers for Step 3 (supports JPEG, PNG, WebP, HEIC/HEIF conversion, and large photos)
+  const handleImageChange = async (e: ChangeEvent<HTMLInputElement>, type: 'visual' | 'thermal') => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onloadend = () => {
+    if (type === 'visual') {
+      setIsProcessingVisual(true);
+      setVisualPreviewNotice('');
+    } else {
+      setIsProcessingThermal(true);
+      setThermalPreviewNotice('');
+    }
+
+    try {
+      const processed = await processUploadedImageFile(file);
+      if (type === 'visual') {
+        setVisualFile(processed.file);
+        setVisualPreview(processed.previewUrl);
+        if (processed.unsupportedPreview) {
+          setVisualPreviewNotice(processed.error || `Attached ${processed.file.name} (preview unavailable in browser)`);
+        }
+      } else {
+        setThermalFile(processed.file);
+        setThermalPreview(processed.previewUrl);
+        if (processed.unsupportedPreview) {
+          setThermalPreviewNotice(processed.error || `Attached ${processed.file.name} (preview unavailable in browser)`);
+        }
+      }
+    } catch (err) {
+      console.warn(`Failed preparing ${type} image preview:`, err);
       if (type === 'visual') {
         setVisualFile(file);
-        setVisualPreview(reader.result as string);
+        setVisualPreview('');
+        setVisualPreviewNotice(`Attached ${file.name} (preview failed to decode in browser)`);
       } else {
         setThermalFile(file);
-        setThermalPreview(reader.result as string);
+        setThermalPreview('');
+        setThermalPreviewNotice(`Attached ${file.name} (preview failed to decode in browser)`);
       }
-    };
-    reader.readAsDataURL(file);
+    } finally {
+      if (type === 'visual') {
+        setIsProcessingVisual(false);
+      } else {
+        setIsProcessingThermal(false);
+      }
+    }
   };
 
   // Handle Online PRPD Image Upload & Smart Analysis
@@ -797,6 +835,7 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
     if (asset.size) setSize(asset.size);
     if (asset.assetValue) setAssetValue(asset.assetValue);
     if (asset.qrDocument) setQrDocument(asset.qrDocument);
+    setPhase(asset.phase || '');
   };
 
   // Search equipment by 1 of 4 identifiers
@@ -1072,7 +1111,7 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
         costCenter || '', gistag || '', assetClass || '', contractNumber || '',
         feeder || '', substationId || '', operateId || '', serialNumber || '',
         model || '', workOrder || '', size || '', assetValue || '',
-        finalEquipmentId, (qrDocument || '').trim()
+        finalEquipmentId, (qrDocument || '').trim(), (phase || '').trim()
       ];
 
       // Tab 2: Engineering Information (Columns A to L)
@@ -1223,6 +1262,7 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
         assetValue,
         equipmentId: finalEquipmentId,
         qrDocument: (qrDocument || '').trim(),
+        phase: (phase || '').trim(),
         loadCurrent: parseFloat(loadCurrent) || 120, sheathCurrent: parseFloat(sheathCurrent) || 8,
         surfaceTemperature: parseFloat(surfaceTemp) || 35, externalDischarge: parseFloat(discharge) || 5,
         pdResult, onlinePdAmplitude: parseFloat(onlinePdAmplitude) || (parseFloat(prpdPeakCharge) || 0),
@@ -1890,6 +1930,25 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
                     ))}
                   </select>
                 </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[10px] font-bold text-purple-900 uppercase flex items-center justify-between">
+                    <span>Phase (Col AI)</span>
+                    <span className="text-[9px] font-semibold text-purple-700 bg-purple-50 px-1.5 py-0.5 rounded">
+                      Editable
+                    </span>
+                  </label>
+                  <select
+                    value={phase}
+                    onChange={e => setPhase(e.target.value)}
+                    className="bg-white border border-gray-300 rounded-lg py-2 px-3 text-xs font-medium text-gray-800 focus:outline-hidden focus:border-purple-600 focus:ring-1 focus:ring-purple-600 shadow-xs"
+                  >
+                    <option value="">-- Select Phase --</option>
+                    {PHASE_OPTIONS.map(p => (
+                      <option key={p} value={p}>{p}</option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               {/* Grid 2 */}
@@ -2456,30 +2515,80 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
                 <p className="text-[10px] text-gray-400">Take or upload visual photos and thermal thermograms linked to your Google Drive</p>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {/* Visual */}
                 <div className="flex flex-col gap-2">
                   <label className="text-[10px] font-bold text-gray-400 uppercase block">Visual Asset Picture</label>
                   <div className="border-2 border-dashed border-gray-200 rounded-xl p-4 flex flex-col items-center justify-center text-center cursor-pointer hover:border-purple-300 relative min-h-[160px] overflow-hidden bg-gray-50/50">
-                    {visualPreview ? (
+                    {isProcessingVisual ? (
+                      <div className="flex flex-col items-center justify-center gap-2 text-purple-700 z-10">
+                        <Loader2 className="w-7 h-7 animate-spin" />
+                        <span className="text-[11px] font-bold">Loading image preview...</span>
+                      </div>
+                    ) : visualPreview ? (
                       <>
-                        <img src={visualPreview} alt="Visual Preview" className="absolute inset-0 w-full h-full object-cover" />
-                        <div className="absolute top-1 right-1 bg-black/60 text-white rounded-full p-1 cursor-pointer" onClick={() => { setVisualFile(null); setVisualPreview(''); }}>
-                          <span className="text-[9px] font-black uppercase px-1">Clear</span>
+                        <img
+                          src={visualPreview}
+                          alt="Visual Preview"
+                          onError={() => {
+                            setVisualPreview('');
+                            setVisualPreviewNotice(
+                              visualFile
+                                ? `Attached ${visualFile.name} (preview unavailable in browser)`
+                                : 'Preview unavailable in browser'
+                            );
+                          }}
+                          className="absolute inset-0 w-full h-full object-cover"
+                        />
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setVisualFile(null);
+                            setVisualPreview('');
+                            setVisualPreviewNotice('');
+                          }}
+                          className="absolute top-2 right-2 z-20 bg-black/70 hover:bg-black text-white rounded-full px-2.5 py-1 cursor-pointer transition-colors"
+                        >
+                          <span className="text-[9px] font-black uppercase">Clear</span>
+                        </button>
+                      </>
+                    ) : visualFile && visualPreviewNotice ? (
+                      <>
+                        <div className="flex flex-col items-center justify-center gap-1.5 px-3 z-10">
+                          <ShieldCheck className="w-7 h-7 text-emerald-600" />
+                          <span className="text-[11px] font-bold text-gray-800 break-all">{visualFile.name}</span>
+                          <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                            {visualPreviewNotice}
+                          </span>
                         </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setVisualFile(null);
+                            setVisualPreview('');
+                            setVisualPreviewNotice('');
+                          }}
+                          className="absolute top-2 right-2 z-20 bg-black/70 hover:bg-black text-white rounded-full px-2.5 py-1 cursor-pointer transition-colors"
+                        >
+                          <span className="text-[9px] font-black uppercase">Clear</span>
+                        </button>
                       </>
                     ) : (
                       <>
                         <Camera className="w-8 h-8 text-gray-300 mb-2" />
                         <span className="text-[11px] text-gray-700 font-bold block">Upload Field Photo</span>
-                        <span className="text-[9px] text-gray-400 block mt-0.5">Drag & drop or Click</span>
+                        <span className="text-[9px] text-gray-400 block mt-0.5">Drag & drop or Click (JPG, PNG, HEIC, WEBP)</span>
                       </>
                     )}
                     <input
                       type="file"
-                      accept="image/*"
+                      accept="image/*,.heic,.heif"
                       onChange={e => handleImageChange(e, 'visual')}
-                      className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                      className="absolute inset-0 z-10 opacity-0 cursor-pointer w-full h-full"
                     />
                   </div>
                 </div>
@@ -2488,25 +2597,75 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
                 <div className="flex flex-col gap-2">
                   <label className="text-[10px] font-bold text-gray-400 uppercase block">Thermal Thermogram Scan</label>
                   <div className="border-2 border-dashed border-gray-200 rounded-xl p-4 flex flex-col items-center justify-center text-center cursor-pointer hover:border-purple-300 relative min-h-[160px] overflow-hidden bg-gray-50/50">
-                    {thermalPreview ? (
+                    {isProcessingThermal ? (
+                      <div className="flex flex-col items-center justify-center gap-2 text-purple-700 z-10">
+                        <Loader2 className="w-7 h-7 animate-spin" />
+                        <span className="text-[11px] font-bold">Loading image preview...</span>
+                      </div>
+                    ) : thermalPreview ? (
                       <>
-                        <img src={thermalPreview} alt="Thermal Preview" className="absolute inset-0 w-full h-full object-cover" />
-                        <div className="absolute top-1 right-1 bg-black/60 text-white rounded-full p-1 cursor-pointer" onClick={() => { setThermalFile(null); setThermalPreview(''); }}>
-                          <span className="text-[9px] font-black uppercase px-1">Clear</span>
+                        <img
+                          src={thermalPreview}
+                          alt="Thermal Preview"
+                          onError={() => {
+                            setThermalPreview('');
+                            setThermalPreviewNotice(
+                              thermalFile
+                                ? `Attached ${thermalFile.name} (preview unavailable in browser)`
+                                : 'Preview unavailable in browser'
+                            );
+                          }}
+                          className="absolute inset-0 w-full h-full object-cover"
+                        />
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setThermalFile(null);
+                            setThermalPreview('');
+                            setThermalPreviewNotice('');
+                          }}
+                          className="absolute top-2 right-2 z-20 bg-black/70 hover:bg-black text-white rounded-full px-2.5 py-1 cursor-pointer transition-colors"
+                        >
+                          <span className="text-[9px] font-black uppercase">Clear</span>
+                        </button>
+                      </>
+                    ) : thermalFile && thermalPreviewNotice ? (
+                      <>
+                        <div className="flex flex-col items-center justify-center gap-1.5 px-3 z-10">
+                          <ShieldCheck className="w-7 h-7 text-emerald-600" />
+                          <span className="text-[11px] font-bold text-gray-800 break-all">{thermalFile.name}</span>
+                          <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                            {thermalPreviewNotice}
+                          </span>
                         </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setThermalFile(null);
+                            setThermalPreview('');
+                            setThermalPreviewNotice('');
+                          }}
+                          className="absolute top-2 right-2 z-20 bg-black/70 hover:bg-black text-white rounded-full px-2.5 py-1 cursor-pointer transition-colors"
+                        >
+                          <span className="text-[9px] font-black uppercase">Clear</span>
+                        </button>
                       </>
                     ) : (
                       <>
                         <Camera className="w-8 h-8 text-gray-300 mb-2" />
                         <span className="text-[11px] text-gray-700 font-bold block">Upload Thermogram Scan</span>
-                        <span className="text-[9px] text-gray-400 block mt-0.5">Drag & drop or Click</span>
+                        <span className="text-[9px] text-gray-400 block mt-0.5">Drag & drop or Click (JPG, PNG, HEIC, WEBP)</span>
                       </>
                     )}
                     <input
                       type="file"
-                      accept="image/*"
+                      accept="image/*,.heic,.heif"
                       onChange={e => handleImageChange(e, 'thermal')}
-                      className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                      className="absolute inset-0 z-10 opacity-0 cursor-pointer w-full h-full"
                     />
                   </div>
                 </div>
