@@ -112,8 +112,8 @@ export interface EngineeringInformation {
   pdResult: PDResultType;
   onlinePdAmplitude: number; // pC (inserted at J)
   insulationResistance: number; // GOhm (shifted to K)
-  tanDelta: TanDeltaResult; // (shifted to L)
-  tanDeltaAmplitude: number; // (added at M)
+  tanDelta: TanDeltaResult; // (Col L)
+  tanDeltaAmplitude?: number; // legacy optional
   customFields?: Record<string, string>;
 }
 

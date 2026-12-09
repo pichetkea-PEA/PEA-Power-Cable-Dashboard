@@ -1,20 +1,6 @@
 import { useState, useEffect, useMemo, ChangeEvent } from 'react';
 import { jsPDF } from 'jspdf';
 import { QRCodeSVG } from 'qrcode.react';
-import { 
-  ResponsiveContainer, 
-  AreaChart, 
-  Area, 
-  LineChart, 
-  Line, 
-  BarChart, 
-  Bar, 
-  XAxis, 
-  YAxis, 
-  CartesianGrid, 
-  Tooltip, 
-  Legend 
-} from 'recharts';
 import { exportAssetToPDF } from '../utils/pdfGenerator';
 import { getBangkokTimestamp, parseTimestampMs, formatSubmissionFolderName, getLatestAssetsByEquipmentId } from '../utils/dateUtils';
 import { 
@@ -96,8 +82,11 @@ import {
   ZoomIn
 } from 'lucide-react';
 import { AssetQRCodeModal, QRScannerModal } from './AssetQRCodeModal';
+import WizardTelemetryOverview from './diagnostics/WizardTelemetryOverview';
 import OnlinePrpdDiagnostics from './diagnostics/OnlinePrpdDiagnostics';
 import OfflinePdDiagnostics from './diagnostics/OfflinePdDiagnostics';
+import DiagnosticTrendsAndPrpdGrowth from './diagnostics/DiagnosticTrendsAndPrpdGrowth';
+import { buildDiagnosticTimeline, analyzePrpdGrowth } from '../utils/prpdGrowthAnalysis';
 import DiagnosticEditModal from './DiagnosticEditModal';
 import AssetSearchExport from './AssetSearchExport';
 
@@ -319,49 +308,16 @@ export default function AssetRecord({
   }, [selectedAssetHistory]);
 
   // --- Admin Diagnostics & PDF State ---
-  const [adminSuitePage, setAdminSuitePage] = useState<'trends' | 'online_prpd' | 'offline_pd'>('trends');
-  const [activeAdminTab, setActiveAdminTab] = useState<'load' | 'sheath' | 'pd' | 'insulation' | 'tanDelta'>('load');
+  const [adminSuitePage, setAdminSuitePage] = useState<'wizard_telemetry' | 'online_prpd' | 'offline_pd' | 'trends_growth'>('wizard_telemetry');
   const [generatingPDF, setGeneratingPDF] = useState<boolean>(false);
 
-  const parametricTrendData = useMemo(() => {
-    if (!selectedAsset) return [];
-
-    // Strictly derive parametric diagnostic trends from actual database history records
-    const records = selectedAssetHistory.length > 0 ? selectedAssetHistory : [selectedAsset];
-    return records.map((h, index) => {
-      const rawDate = h.timestamp
-        ? h.timestamp.split(' ')[0]
-        : (h.offlineTestDate || h.pdDiagnostics?.offlineTestDate || `Log #${index + 1}`);
-      const pdVal =
-        h.pdDiagnostics?.onlinePrpdAmplitude ??
-        h.onlinePdAmplitude ??
-        h.onlinePrpdAmplitude ??
-        h.externalDischarge ??
-        0;
-      const tdNumeric =
-        h.tanDelta === 'Action Required' || h.pdDiagnostics?.tdIeee4002Criteria === 'Action Required'
-          ? 3
-          : h.tanDelta === 'Further Study Advised' || h.pdDiagnostics?.tdIeee4002Criteria === 'Further Study Advised'
-          ? 2
-          : h.tanDelta === 'No Action Required' || h.pdDiagnostics?.tdIeee4002Criteria === 'No Action Required'
-          ? 1
-          : 0;
-
-      return {
-        index: index + 1,
-        date: rawDate,
-        timestamp: h.timestamp || rawDate,
-        operator: h.operatorName || h.pdDiagnostics?.operatorName || 'Recorded',
-        loadCurrent: h.loadCurrent ?? 0,
-        sheathCurrent: h.sheathCurrent ?? 0,
-        surfaceTemperature: h.surfaceTemperature ?? 0,
-        externalDischarge: pdVal,
-        insulationResistance: h.insulationResistance ?? 0,
-        tanDelta: tdNumeric,
-        tdStage2Mean: h.pdDiagnostics?.tdStage2Mean ?? h.tdStage2Mean ?? h.tanDeltaAmplitude ?? 0
-      };
-    });
+  const diagnosticTimeline = useMemo(() => {
+    return buildDiagnosticTimeline(selectedAsset, selectedAssetHistory);
   }, [selectedAsset, selectedAssetHistory]);
+
+  const prpdGrowthSummary = useMemo(() => {
+    return analyzePrpdGrowth(diagnosticTimeline);
+  }, [diagnosticTimeline]);
 
   const handleDownloadExecutivePDF = async () => {
     if (!selectedAsset) return;
@@ -395,16 +351,18 @@ export default function AssetRecord({
       
       doc.setFontSize(9);
       doc.setFont('helvetica', 'normal');
-      doc.text(`This document compiles active diagnostic telemetry, historical parametric patterns, and AI predictive analysis for the grid transmission asset registered under identifier:`, 15, 58);
+      doc.text(`This document compiles active diagnostic telemetry, historical parametric patterns, and PRPD progression analysis for the grid transmission asset:`, 15, 58);
       
       doc.setFont('helvetica', 'bold');
       doc.text(`Equipment ID: ${selectedAsset.equipmentId}`, 15, 63);
 
+      const latestPt = diagnosticTimeline[diagnosticTimeline.length - 1];
+
       // Draw a neat bounding box for General details
       doc.setFillColor(250, 250, 250);
-      doc.rect(15, 68, docWidth - 30, 48, 'F');
+      doc.rect(15, 68, docWidth - 30, 52, 'F');
       doc.setDrawColor(230, 230, 230);
-      doc.rect(15, 68, docWidth - 30, 48, 'S');
+      doc.rect(15, 68, docWidth - 30, 52, 'S');
 
       // Left Column details
       doc.setFontSize(9);
@@ -418,53 +376,57 @@ export default function AssetRecord({
       doc.text(`Voltage Level: ${selectedAsset.voltageLevel || 'N/A'} kV`, 20, 96);
       doc.text(`Installation Year: ${selectedAsset.yearOfRegistration || 'N/A'}`, 20, 101);
       doc.text(`Location City: ${selectedAsset.city || 'N/A'}`, 20, 106);
+      doc.text(`PRPD Growth Verdict: ${prpdGrowthSummary.statusLabel}`, 20, 111);
 
       // Right Column details
       doc.setFont('helvetica', 'bold');
-      doc.text('INTEGRITY TELEMETRY', docWidth / 2 + 10, 75);
+      doc.text('INTEGRITY TELEMETRY (WIZARD STEPS 2-5)', docWidth / 2 + 10, 75);
       
       doc.setFont('helvetica', 'normal');
-      doc.text(`Calculated Health Score: ${selectedAsset.healthScore || '100'} / 100`, docWidth / 2 + 10, 81);
-      doc.text(`Health Band Classification: ${selectedAsset.healthStatus || 'Green'}`, docWidth / 2 + 10, 86);
-      doc.text(`Measured Surface Temp: ${selectedAsset.surfaceTemperature || '35'} C`, docWidth / 2 + 10, 91);
-      doc.text(`Partial Discharge Level: ${selectedAsset.externalDischarge || '0'} pC`, docWidth / 2 + 10, 96);
-      doc.text(`Insulation Resistance: ${selectedAsset.insulationResistance || '15.0'} GOhm`, docWidth / 2 + 10, 101);
-      doc.text(`Tan Delta Loss Result: ${selectedAsset.tanDelta || 'No Record'}`, docWidth / 2 + 10, 106);
+      doc.text(`Health Score / Band: ${selectedAsset.healthScore || '100'} / 100 (${selectedAsset.healthStatus || 'Green'})`, docWidth / 2 + 10, 81);
+      doc.text(`Load / Sheath: ${latestPt?.loadCurrent ?? selectedAsset.loadCurrent ?? 0} A / ${latestPt?.sheathCurrent ?? selectedAsset.sheathCurrent ?? 0} A`, docWidth / 2 + 10, 86);
+      doc.text(`Surface Temp: ${latestPt?.surfaceTemperature ?? selectedAsset.surfaceTemperature ?? 0} C`, docWidth / 2 + 10, 91);
+      doc.text(`Online PRPD Amp / Pulse: ${latestPt?.onlinePrpdPeakAmplitude ?? latestPt?.onlinePdAmplitude ?? 0} / ${latestPt?.onlinePrpdPulseRate ?? 0} pps`, docWidth / 2 + 10, 96);
+      doc.text(`Insulation Resistance: ${latestPt?.insulationResistance ?? selectedAsset.insulationResistance ?? 0} GOhm`, docWidth / 2 + 10, 101);
+      doc.text(`Tan Delta Result: ${latestPt?.tdIeee4002Criteria || latestPt?.tanDelta || selectedAsset.tanDelta || 'No Record'}`, docWidth / 2 + 10, 106);
+      doc.text(`Offline Qmax / Risk: ${latestPt?.offlineMaxDischargeNc ?? 'N/A'} nC / ${latestPt?.offlineRiskLevel || 'N/A'}`, docWidth / 2 + 10, 111);
 
       // 3. Historical parametric overview
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(11);
-      doc.text('HISTORICAL PARAMETRIC AUDIT TRAIL', 15, 126);
+      doc.text('HISTORICAL PARAMETRIC & PRPD AUDIT TRAIL', 15, 130);
 
       // Draw a table for past audits
       doc.setFillColor(245, 245, 245);
-      doc.rect(15, 131, docWidth - 30, 8, 'F');
+      doc.rect(15, 135, docWidth - 30, 8, 'F');
       
-      doc.setFontSize(8);
+      doc.setFontSize(7.5);
       doc.setFont('helvetica', 'bold');
-      doc.text('INDEX', 18, 136);
-      doc.text('DATE', 32, 136);
-      doc.text('OPERATOR', 58, 136);
-      doc.text('LOAD (A)', 90, 136);
-      doc.text('SHEATH (A)', 110, 136);
-      doc.text('TEMP (C)', 132, 136);
-      doc.text('PD (pC)', 152, 136);
-      doc.text('INSULATION (GOhm)', 170, 136);
+      doc.text('#', 17, 140);
+      doc.text('DATE', 24, 140);
+      doc.text('OPERATOR', 50, 140);
+      doc.text('LOAD(A)', 78, 140);
+      doc.text('TEMP(C)', 96, 140);
+      doc.text('PD AMP', 114, 140);
+      doc.text('PULSE(pps)', 134, 140);
+      doc.text('INSUL(GOhm)', 156, 140);
+      doc.text('PRPD SEV', 178, 140);
 
       doc.setFont('helvetica', 'normal');
-      let currentY = 143;
+      let currentY = 147;
       // Draw rows from history data
-      const limitHistory = parametricTrendData.slice(-5); // take latest 5 entries
+      const limitHistory = diagnosticTimeline.slice(-5); // take latest 5 entries
       limitHistory.forEach((h) => {
         doc.line(15, currentY - 4, docWidth - 15, currentY - 4);
-        doc.text(String(h.index), 18, currentY);
-        doc.text(String(h.date), 32, currentY);
-        doc.text(String(h.operator).substring(0, 15), 58, currentY);
-        doc.text(String(h.loadCurrent), 90, currentY);
-        doc.text(String(h.sheathCurrent), 110, currentY);
-        doc.text(String(h.surfaceTemperature), 132, currentY);
-        doc.text(String(h.externalDischarge), 152, currentY);
-        doc.text(String(h.insulationResistance), 170, currentY);
+        doc.text(String(h.index), 17, currentY);
+        doc.text(String(h.displayLabel).substring(0, 14), 24, currentY);
+        doc.text(String(h.operatorName).substring(0, 13), 50, currentY);
+        doc.text(String(h.loadCurrent), 78, currentY);
+        doc.text(String(h.surfaceTemperature), 96, currentY);
+        doc.text(String(h.chartPdAmplitude), 114, currentY);
+        doc.text(String(h.onlinePrpdPulseRate ?? '-'), 134, currentY);
+        doc.text(String(h.insulationResistance), 156, currentY);
+        doc.text(String(h.onlinePrpdSeverity || '-').substring(0, 10), 178, currentY);
         currentY += 6;
       });
       doc.line(15, currentY - 4, docWidth - 15, currentY - 4);
@@ -550,7 +512,7 @@ export default function AssetRecord({
         if (lower.includes('general') || lower.includes('detail')) {
           ['voltageLevel', 'city', 'locationType', 'equipmentType', 'substationName', 'landmark', 'gps', 'yearOfRegistration', 'assetNumber', 'adsNumber', 'assetValue', 'model', 'serialNumber', 'size', 'manufacturer', 'country', 'wbs'].forEach(k => fields.add(k));
         } else if (lower.includes('engineering') || lower.includes('telemetry') || lower.includes('spec')) {
-          ['loadCurrent', 'sheathCurrent', 'surfaceTemperature', 'externalDischarge', 'pdResult', 'onlinePdAmplitude', 'insulationResistance', 'tanDelta', 'tanDeltaAmplitude'].forEach(k => fields.add(k));
+          ['loadCurrent', 'sheathCurrent', 'surfaceTemperature', 'externalDischarge', 'pdResult', 'onlinePdAmplitude', 'insulationResistance', 'tanDelta'].forEach(k => fields.add(k));
         } else if (lower.includes('visual') || lower.includes('thermal') || lower.includes('image') || lower.includes('photo')) {
           fields.add('visualPictureUrl');
           fields.add('thermalImageUrl');
@@ -567,7 +529,7 @@ export default function AssetRecord({
         if (lower.includes('general') || lower.includes('detail')) {
           ['voltageLevel', 'city', 'locationType', 'equipmentType', 'substationName', 'landmark', 'gps', 'yearOfRegistration', 'assetNumber', 'adsNumber', 'assetValue', 'model', 'serialNumber', 'size', 'manufacturer', 'country', 'wbs'].forEach(k => fields.add(k));
         } else if (lower.includes('engineering') || lower.includes('telemetry') || lower.includes('spec')) {
-          ['loadCurrent', 'sheathCurrent', 'surfaceTemperature', 'externalDischarge', 'pdResult', 'onlinePdAmplitude', 'insulationResistance', 'tanDelta', 'tanDeltaAmplitude'].forEach(k => fields.add(k));
+          ['loadCurrent', 'sheathCurrent', 'surfaceTemperature', 'externalDischarge', 'pdResult', 'onlinePdAmplitude', 'insulationResistance', 'tanDelta'].forEach(k => fields.add(k));
         } else if (lower.includes('visual') || lower.includes('thermal') || lower.includes('image') || lower.includes('photo')) {
           fields.add('visualPictureUrl');
           fields.add('thermalImageUrl');
@@ -620,7 +582,6 @@ export default function AssetRecord({
         if (Number(selectedAsset.onlinePdAmplitude || 0) !== Number(prevRevision.onlinePdAmplitude || 0)) fields.add('onlinePdAmplitude');
         if (Number(selectedAsset.insulationResistance || 0) !== Number(prevRevision.insulationResistance || 0)) fields.add('insulationResistance');
         if ((selectedAsset.tanDelta || '') !== (prevRevision.tanDelta || '')) fields.add('tanDelta');
-        if (Number(selectedAsset.tanDeltaAmplitude || 0) !== Number(prevRevision.tanDeltaAmplitude || 0)) fields.add('tanDeltaAmplitude');
         if ((selectedAsset.visualPictureUrl || '') !== (prevRevision.visualPictureUrl || '')) fields.add('visualPictureUrl');
         if ((selectedAsset.thermalImageUrl || '') !== (prevRevision.thermalImageUrl || '')) fields.add('thermalImageUrl');
       }
@@ -718,9 +679,8 @@ export default function AssetRecord({
   const [editQrDocument, setEditQrDocument] = useState<string>('');
   const [showAdvancedEdit, setShowAdvancedEdit] = useState<boolean>(false);
 
-  // 2 New Engineering columns
+  // Online PD Amplitude
   const [editOnlinePdAmplitude, setEditOnlinePdAmplitude] = useState<string>('');
-  const [editTanDeltaAmplitude, setEditTanDeltaAmplitude] = useState<string>('');
 
   const [editVisualUrl, setEditVisualUrl] = useState<string>('');
   const [editThermalUrl, setEditThermalUrl] = useState<string>('');
@@ -1070,7 +1030,6 @@ export default function AssetRecord({
     setEditOnlinePdAmplitude(asset.onlinePdAmplitude?.toString() || '');
     setEditInsulation(asset.insulationResistance?.toString() || '');
     setEditTanDelta(asset.tanDelta || 'No Action Required');
-    setEditTanDeltaAmplitude(asset.tanDeltaAmplitude?.toString() || '');
 
     // Visuals
     setEditVisualUrl(asset.visualPictureUrl || '');
@@ -1322,7 +1281,6 @@ export default function AssetRecord({
         onlinePdAmplitude: parseFloat(editOnlinePdAmplitude) || 0,
         insulationResistance: parseFloat(editInsulation) || 15.0,
         tanDelta: editTanDelta,
-        tanDeltaAmplitude: parseFloat(editTanDeltaAmplitude) || 0,
         visualPictureUrl: finalVisualUrl || visualPreview,
         thermalImageUrl: finalThermalUrl || thermalPreview,
         qrDocument: (editQrDocument || '').trim()
@@ -1372,8 +1330,7 @@ export default function AssetRecord({
             parseFloat(editLoadCurrent) || 120, parseFloat(editSheathCurrent) || 8,
             parseFloat(editTemp) || 35, parseFloat(editDischarge) || 5, editPdResult,
             parseFloat(editOnlinePdAmplitude) || 0,
-            parseFloat(editInsulation) || 15.0, editTanDelta,
-            parseFloat(editTanDeltaAmplitude) || 0
+            parseFloat(editInsulation) || 15.0, editTanDelta
           ];
 
           const visualRow = [
@@ -1383,7 +1340,7 @@ export default function AssetRecord({
 
           await updateSheetRow(activeToken, targetSpreadsheetId, 'General Information', genRowIndex, generalRow, 'A:AH');
           if (engRowIndex !== -1) {
-            await updateSheetRow(activeToken, targetSpreadsheetId, 'Engineering Information', engRowIndex, engineeringRow, 'A:M');
+            await updateSheetRow(activeToken, targetSpreadsheetId, 'Engineering Information', engRowIndex, engineeringRow, 'A:L');
           } else {
             await appendEngineeringRow(activeToken, targetSpreadsheetId, engineeringRow);
           }
@@ -1597,8 +1554,7 @@ export default function AssetRecord({
         parseFloat(editLoadCurrent) || 120, parseFloat(editSheathCurrent) || 8,
         parseFloat(editTemp) || 35, parseFloat(editDischarge) || 5, editPdResult,
         parseFloat(editOnlinePdAmplitude) || 0,
-        parseFloat(editInsulation) || 15.0, editTanDelta,
-        parseFloat(editTanDeltaAmplitude) || 0
+        parseFloat(editInsulation) || 15.0, editTanDelta
       ];
 
       const visualRow = [
@@ -1651,7 +1607,6 @@ export default function AssetRecord({
         onlinePdAmplitude: parseFloat(editOnlinePdAmplitude) || 0,
         insulationResistance: parseFloat(editInsulation) || 15.0,
         tanDelta: editTanDelta,
-        tanDeltaAmplitude: parseFloat(editTanDeltaAmplitude) || 0,
         visualPictureUrl: finalVisualUrl || visualPreview,
         thermalImageUrl: finalThermalUrl || thermalPreview,
         qrDocument: (editQrDocument || '').trim()
@@ -2858,19 +2813,6 @@ export default function AssetRecord({
                           </select>
                         </div>
                       </div>
-
-                      <div className="flex flex-col">
-                        {renderFieldLabel('Tan Delta Amplitude', 'tanDeltaAmplitude')}
-                        <input
-                          type="number"
-                          step="any"
-                          value={editTanDeltaAmplitude}
-                          onChange={e => setEditTanDeltaAmplitude(e.target.value)}
-                          disabled={!isEditing}
-                          className={getInputClassName('tanDeltaAmplitude')}
-                          placeholder="e.g. 0.0025"
-                        />
-                      </div>
                     </div>
                   </div>
                 </div>
@@ -3174,38 +3116,41 @@ export default function AssetRecord({
 
           {/* ADMIN & MANAGER ENGINEERING DIAGNOSTICS */}
           {(user.role === 'Admin' || user.role === 'Manager') && (
-            <div className="bg-white rounded-2xl border border-gray-100 p-6 shadow-sm space-y-6 mt-6 animate-fadeIn" id="admin-diagnostics-card">
+            <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-6 mt-6" id="admin-diagnostics-card">
               
-              {/* Suite Top Navigation Header & Page Switcher Tabs */}
-              <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-gray-100 pb-5 gap-4">
+              {/* Suite Top Navigation Header & Executive PDF */}
+              <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-slate-200 pb-4 gap-4">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] font-black text-purple-700 tracking-wider uppercase block bg-purple-100/70 px-2 py-0.5 rounded-sm">
-                      Admin Advanced Diagnostic Suite
-                    </span>
-                    <span className="text-[10px] font-bold text-gray-500">
-                      Multi-Module High Voltage Engineering
-                    </span>
+                  <div className="text-[11px] font-bold text-purple-800 uppercase tracking-wider">
+                    Admin Advanced Diagnostic Suite · Submit Log Wizard Pages 2–5
                   </div>
-                  <h3 className="text-lg font-black text-gray-900 uppercase tracking-tight mt-1">
-                    {adminSuitePage === 'trends' ? 'Page 1: Individual Parametric Diagnostic Trend Charts' :
-                     adminSuitePage === 'online_prpd' ? 'Page 2: Online HFCT PRPD Pattern Diagnostics & Analysis' :
-                     'Page 3: Offline Cable PD Diagnostics, TDR Localization & 3x3 Risk Matrix'}
+                  <h3 className="text-lg font-bold text-slate-900 tracking-tight mt-0.5">
+                    {adminSuitePage === 'wizard_telemetry'
+                      ? 'Page 1: Engineering Telemetry & Visual Capture (Wizard Steps 2–3)'
+                      : adminSuitePage === 'online_prpd'
+                      ? 'Page 2: Online HFCT PRPD Pattern Diagnostics (Wizard Step 4)'
+                      : adminSuitePage === 'offline_pd'
+                      ? 'Page 3: Offline PD, Tan Delta & 3×3 Risk Matrix (Wizard Step 5)'
+                      : 'Page 4: Parameter Trends & PRPD Pattern Changing Analysis'}
                   </h3>
-                  <p className="text-[11px] text-gray-500 mt-0.5">
-                    {adminSuitePage === 'trends' && 'Select a key parameter below to view historical logs, trend projections, and AI determination recommendations.'}
-                    {adminSuitePage === 'online_prpd' && 'HFCT high-frequency online sensor Phase Resolved Partial Discharge patterns with interactive crosshairs and downloadable templates.'}
-                    {adminSuitePage === 'offline_pd' && 'Very Low Frequency (VLF) Time Domain Reflectometry charge-distance localization and IEEE 400.2 / CIGRE failure risk mapping.'}
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {adminSuitePage === 'wizard_telemetry' &&
+                      'Direct field telemetry from Submit Log Step 2 (load, sheath, temperature, PD, insulation, tan delta) and Step 3 (visual & thermal captures).'}
+                    {adminSuitePage === 'online_prpd' &&
+                      'Online HFCT PRPD captures, amplitude (mV/pC), pulse repetition rate (pps), phase range, defect class, and severity across records.'}
+                    {adminSuitePage === 'offline_pd' &&
+                      'Offline VLF Time Domain Reflectometry localization, 3-stage Tan Delta IEEE 400.2-2024 criteria, and 3×3 failure risk matrix.'}
+                    {adminSuitePage === 'trends_growth' &&
+                      'Chronological parameter trends (load current, PD amplitude, PD pulse rate) and record-over-record PRPD growth quantification.'}
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {/* Executive PDF Download button */}
+                <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={handleDownloadExecutivePDF}
                     disabled={generatingPDF}
-                    className="bg-purple-900 text-white hover:bg-purple-950 disabled:bg-purple-800/50 px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 shadow-sm cursor-pointer"
+                    className="bg-purple-900 text-white hover:bg-purple-950 disabled:bg-purple-800/50 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {generatingPDF ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FilePenLine className="w-3.5 h-3.5" />}
                     <span>Executive Summary PDF</span>
@@ -3213,250 +3158,109 @@ export default function AssetRecord({
                 </div>
               </div>
 
-              {/* Suite Top 3-Page Selector */}
-              <div className="flex flex-wrap gap-2 p-1.5 bg-gray-100/80 rounded-2xl border border-gray-200">
+              {/* Suite Top 4-Page Selector */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 p-1.5 bg-slate-100 rounded-xl border border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setAdminSuitePage('trends')}
-                  className={`flex-1 min-w-[200px] py-2.5 px-4 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-2 ${
-                    adminSuitePage === 'trends'
-                      ? 'bg-white text-purple-900 shadow-sm border border-gray-200'
-                      : 'text-gray-600 hover:text-gray-900 hover:bg-white/50'
+                  onClick={() => setAdminSuitePage('wizard_telemetry')}
+                  className={`py-2.5 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap ${
+                    adminSuitePage === 'wizard_telemetry'
+                      ? 'bg-white text-purple-900 shadow-xs border border-slate-200'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                   }`}
                 >
-                  <TrendingUp className="w-4 h-4 text-purple-600" />
-                  <span>Page 1: Parametric Diagnostic Trends</span>
+                  <Database className="w-4 h-4 text-purple-700 shrink-0" />
+                  <span>Page 1: Telemetry & Visual (2–3)</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setAdminSuitePage('online_prpd')}
-                  className={`flex-1 min-w-[200px] py-2.5 px-4 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-2 ${
+                  className={`py-2.5 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap ${
                     adminSuitePage === 'online_prpd'
-                      ? 'bg-white text-purple-900 shadow-sm border border-gray-200'
-                      : 'text-gray-600 hover:text-gray-900 hover:bg-white/50'
+                      ? 'bg-white text-purple-900 shadow-xs border border-slate-200'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                   }`}
                 >
-                  <Activity className="w-4 h-4 text-indigo-600" />
-                  <span>Page 2: Online HFCT PRPD Pattern</span>
+                  <Activity className="w-4 h-4 text-indigo-600 shrink-0" />
+                  <span>Page 2: Online PRPD (Step 4)</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setAdminSuitePage('offline_pd')}
-                  className={`flex-1 min-w-[200px] py-2.5 px-4 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-2 ${
+                  className={`py-2.5 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap ${
                     adminSuitePage === 'offline_pd'
-                      ? 'bg-white text-purple-900 shadow-sm border border-gray-200'
-                      : 'text-gray-600 hover:text-gray-900 hover:bg-white/50'
+                      ? 'bg-white text-purple-900 shadow-xs border border-slate-200'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                   }`}
                 >
-                  <FileText className="w-4 h-4 text-red-600" />
-                  <span>Page 3: Offline PD, Tan Delta and 3x3 Risk Matrix</span>
+                  <FileText className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>Page 3: Offline PD & TD (Step 5)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAdminSuitePage('trends_growth')}
+                  className={`py-2.5 px-3 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap ${
+                    adminSuitePage === 'trends_growth'
+                      ? 'bg-white text-purple-900 shadow-xs border border-slate-200'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
+                  }`}
+                >
+                  <TrendingUp className="w-4 h-4 text-fuchsia-700 shrink-0" />
+                  <span>Page 4: Trends & PRPD Growth</span>
                 </button>
               </div>
 
-              {/* PAGE 1 CONTENT: PARAMETRIC TREND CHARTS */}
-              {adminSuitePage === 'trends' && (
-                <div className="space-y-4 animate-fadeIn">
-                  <div className="flex flex-wrap items-center justify-between gap-2 bg-purple-50/70 border border-purple-100 rounded-xl px-4 py-2.5 text-xs">
-                    <div className="flex items-center gap-2 text-purple-950 font-bold">
-                      <Database className="w-4 h-4 text-purple-700" />
-                      <span>
-                        Live Database History ({parametricTrendData.length} Recorded {parametricTrendData.length === 1 ? 'Entry' : 'Entries'})
-                      </span>
-                    </div>
-                    <span className="text-[11px] text-purple-700 font-semibold">
-                      {parametricTrendData.length === 1
-                        ? 'Baseline record from Google Sheets — log additional inspections in Submit Log to plot multi-point trends'
-                        : `Showing ${parametricTrendData.length} chronological logs from Tab 2 (Engineering Information) & Tab 4`}
-                    </span>
-                  </div>
-
-                  {/* Individual Parameters Pills */}
-                  <div className="flex flex-wrap gap-2">
-                    {[
-                      { id: 'load', label: 'Load Current (Amps)' },
-                      { id: 'sheath', label: 'Sheath Current (Amps)' },
-                      { id: 'pd', label: 'PD Trend (pC)' },
-                      { id: 'insulation', label: 'Insulation Resistance (GΩ)' },
-                      { id: 'tanDelta', label: 'Tan Delta Loss Status' }
-                    ].map((pill) => (
-                      <button
-                        key={pill.id}
-                        type="button"
-                        onClick={() => setActiveAdminTab(pill.id as any)}
-                        className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition-all border cursor-pointer ${
-                          activeAdminTab === pill.id
-                            ? 'bg-purple-50 text-purple-700 border-purple-200 shadow-xs'
-                            : 'bg-gray-50 text-gray-600 border-gray-100 hover:bg-gray-100'
-                        }`}
-                      >
-                        {pill.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Chart Stage */}
-                  <div className="bg-gray-50/50 border border-gray-150 rounded-xl p-4 min-h-[300px] flex flex-col justify-between">
-                    <div className="h-[250px] w-full">
-                      <ResponsiveContainer width="100%" height="100%">
-                        {activeAdminTab === 'load' ? (
-                          <AreaChart data={parametricTrendData}>
-                            <defs>
-                              <linearGradient id="colorLoad" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="#8b5cf6" stopOpacity={0.2}/>
-                                <stop offset="95%" stopColor="#8b5cf6" stopOpacity={0}/>
-                              </linearGradient>
-                            </defs>
-                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                            <XAxis dataKey="date" fontSize={10} stroke="#94a3b8" />
-                            <YAxis stroke="#94a3b8" fontSize={10} label={{ value: 'Amps', angle: -90, position: 'insideLeft', style: { fontSize: 10, fill: '#94a3b8' } }} />
-                            <Tooltip />
-                            <Area type="monotone" dataKey="loadCurrent" stroke="#8b5cf6" strokeWidth={2.5} fillOpacity={1} fill="url(#colorLoad)" name="Load Current" />
-                          </AreaChart>
-                        ) : activeAdminTab === 'sheath' ? (
-                          <LineChart data={parametricTrendData}>
-                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                            <XAxis dataKey="date" fontSize={10} stroke="#94a3b8" />
-                            <YAxis stroke="#94a3b8" fontSize={10} label={{ value: 'Amps', angle: -90, position: 'insideLeft', style: { fontSize: 10, fill: '#94a3b8' } }} />
-                            <Tooltip />
-                            <Legend wrapperStyle={{ fontSize: 10 }} />
-                            <Line type="monotone" dataKey="loadCurrent" stroke="#94a3b8" strokeWidth={1.5} strokeDasharray="5 5" name="Load Current" />
-                            <Line type="monotone" dataKey="sheathCurrent" stroke="#ec4899" strokeWidth={2.5} name="Sheath Current" />
-                          </LineChart>
-                        ) : activeAdminTab === 'pd' ? (
-                          <AreaChart data={parametricTrendData}>
-                            <defs>
-                              <linearGradient id="colorPd" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="#ec4899" stopOpacity={0.2}/>
-                                <stop offset="95%" stopColor="#ec4899" stopOpacity={0}/>
-                              </linearGradient>
-                            </defs>
-                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                            <XAxis dataKey="date" fontSize={10} stroke="#94a3b8" />
-                            <YAxis stroke="#94a3b8" fontSize={10} label={{ value: 'pC', angle: -90, position: 'insideLeft', style: { fontSize: 10, fill: '#94a3b8' } }} />
-                            <Tooltip />
-                            <Area type="monotone" dataKey="externalDischarge" stroke="#ec4899" strokeWidth={2.5} fillOpacity={1} fill="url(#colorPd)" name="PD Activity" />
-                          </AreaChart>
-                        ) : activeAdminTab === 'insulation' ? (
-                          <LineChart data={parametricTrendData}>
-                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                            <XAxis dataKey="date" fontSize={10} stroke="#94a3b8" />
-                            <YAxis stroke="#94a3b8" fontSize={10} label={{ value: 'GΩ', angle: -90, position: 'insideLeft', style: { fontSize: 10, fill: '#94a3b8' } }} />
-                            <Tooltip />
-                            <Line type="monotone" dataKey="insulationResistance" stroke="#059669" strokeWidth={2.5} name="Insulation Resistance" />
-                          </LineChart>
-                        ) : (
-                          <BarChart data={parametricTrendData}>
-                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                            <XAxis dataKey="date" fontSize={10} stroke="#94a3b8" />
-                            <YAxis stroke="#94a3b8" fontSize={10} domain={[0, 3]} ticks={[0, 1, 2, 3]} tickFormatter={(v) => v === 3 ? 'Action' : v === 2 ? 'Study' : v === 1 ? 'Safe' : 'No Rec'} />
-                            <Tooltip formatter={(value) => value === 3 ? 'Action Required' : value === 2 ? 'Further Study Advised' : value === 1 ? 'No Action Required' : 'No Record'} />
-                            <Bar dataKey="tanDelta" fill="#d946ef" radius={[4, 4, 0, 0]} name="Tan Delta Severity" maxBarSize={40} />
-                          </BarChart>
-                        )}
-                      </ResponsiveContainer>
-                    </div>
-
-                    {/* AI recommendation box below the chart */}
-                    <div className="bg-purple-50/70 border border-purple-100 rounded-lg p-4 mt-4 space-y-2 text-xs">
-                      <div className="flex items-center gap-1.5 text-purple-900 font-bold uppercase tracking-wide">
-                        <Sparkles className="w-4 h-4 text-purple-700 animate-pulse" />
-                        <span>AI Determination Advisory ({
-                          activeAdminTab === 'load' ? 'Load Management' :
-                          activeAdminTab === 'sheath' ? 'Ground-Shield Shielding' :
-                          activeAdminTab === 'pd' ? 'PD Discharge Propagation' :
-                          activeAdminTab === 'insulation' ? 'Polymer Dielectric Preservation' :
-                          'Tan Delta Loss Factor'
-                        })</span>
-                      </div>
-                      
-                      <div className="text-gray-700 leading-relaxed font-medium">
-                        {activeAdminTab === 'load' && (
-                          <p>
-                            <strong>Keep Asset Alive Directive:</strong> Standardize load monitoring and ensure operational loads remain below <strong>80% capacity (limit: 250A)</strong> to avoid thermal overload and expansion strain.
-                            <br />
-                            <strong className="text-purple-900">Situation Handle:</strong> If peak loading triggers hot-spots, dispatch a crew to perform infrared thermal inspection of connector points at cable bays and transition frames immediately.
-                          </p>
-                        )}
-                        {activeAdminTab === 'sheath' && (
-                          <p>
-                            <strong>Keep Asset Alive Directive:</strong> The sheath-to-load current ratio should strictly remain <strong>below 20%</strong>. Highly elevated sheath current points directly to grounding loop decay, causing copper-screen overheating.
-                            <br />
-                            <strong className="text-purple-900">Situation Handle:</strong> If anomalous sheath currents are recorded, schedule a grounding resistance sweep of the local termination cabinets. Check all bonding links and solidify connections.
-                          </p>
-                        )}
-                        {activeAdminTab === 'pd' && (
-                          <p>
-                            <strong>Keep Asset Alive Directive:</strong> Progressive partial discharge activity signals localized void ionization within cable joints. Keep levels strictly <strong>below 100 pC</strong> to preserve core integrity.
-                            <br />
-                            <strong className="text-purple-900">Situation Handle:</strong> For assets showing severe PD trend peaks, execute online acoustic-UHF localization scans immediately to isolate joints and replace them prior to a disruptive line fault.
-                          </p>
-                        )}
-                        {activeAdminTab === 'insulation' && (
-                          <p>
-                            <strong>Keep Asset Alive Directive:</strong> Dielectric resistance should remain well <strong>above 1.0 GΩ</strong>. Moisture ingress and mechanical stress promote dielectric degradation and polymer micro-treeing.
-                            <br />
-                            <strong className="text-purple-900">Situation Handle:</strong> In case of critically low insulation values (below 1.0 GΩ), isolate the line section and carry out a Very Low Frequency (VLF) AC withstand diagnostic series.
-                          </p>
-                        )}
-                        {activeAdminTab === 'tanDelta' && (
-                          <p>
-                            <strong>Keep Asset Alive Directive:</strong> Maintain proper moisture barrier seals at all junction boxes to prevent polar moisture contamination which accelerates dielectric tangent loss.
-                            <br />
-                            <strong className="text-purple-900">Situation Handle:</strong> If Tan Delta loss results are marked as 'Action Required', perform vacuum-drying nitrogen injection inside the termination chamber or plan section accessory replacement.
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </div>
+              {/* PAGE 1: WIZARD STEPS 2-3 TELEMETRY & VISUAL */}
+              {adminSuitePage === 'wizard_telemetry' && (
+                <WizardTelemetryOverview
+                  asset={selectedAsset}
+                  history={selectedAssetHistory}
+                />
               )}
 
-              {/* PAGE 2 CONTENT: ONLINE HFCT PRPD PATTERN DIAGNOSTICS (READ-ONLY RESULT VIEW) */}
+              {/* PAGE 2: ONLINE HFCT PRPD PATTERN DIAGNOSTICS (WIZARD STEP 4) */}
               {adminSuitePage === 'online_prpd' && (
-                <OnlinePrpdDiagnostics 
-                  asset={selectedAsset} 
+                <OnlinePrpdDiagnostics
+                  asset={selectedAsset}
+                  history={selectedAssetHistory}
                   googleToken={googleToken || undefined}
                   spreadsheetId={spreadsheetId || undefined}
                   driveFolderId={folderId || undefined}
                 />
               )}
 
-              {/* PAGE 3 CONTENT: OFFLINE CABLE PD & 3X3 RISK MATRIX (READ-ONLY RESULT VIEW) */}
+              {/* PAGE 3: OFFLINE CABLE PD & 3X3 RISK MATRIX (WIZARD STEP 5) */}
               {adminSuitePage === 'offline_pd' && (
-                <OfflinePdDiagnostics 
-                  asset={selectedAsset} 
+                <OfflinePdDiagnostics
+                  asset={selectedAsset}
+                  history={selectedAssetHistory}
                 />
               )}
 
-              {/* Bottom Status Bar for Admin Advanced Diagnostic Suite (Read-Only Result View) */}
-              {adminSuitePage !== 'online_prpd' && (
-                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-purple-100 bg-purple-50/40 -mx-6 -mb-6 p-4 rounded-b-2xl">
-                  <div className="flex items-center gap-2 text-xs text-purple-900">
-                    <Activity className="w-4 h-4 text-purple-700" />
-                    <span className="font-semibold">
-                      Google Sheet Tab 4 Telemetry ({adminSuitePage === 'offline_pd' ? 'Cols R–AQ' : 'Engineering & PD DB'}): <strong className="font-mono">{selectedAsset.equipmentId}</strong>
-                    </span>
-                    <span className="text-purple-600/80 text-[11px] hidden sm:inline">
-                      ({adminSuitePage === 'offline_pd'
-                        ? (selectedAsset.pdDiagnostics?.offlinePdfReportUrl ||
-                           selectedAsset.pdDiagnostics?.offlinePdfUrl ||
-                           selectedAsset.pdDiagnostics?.offlineMaxDischarge !== undefined ||
-                           selectedAsset.pdDiagnostics?.tdStage1Mean !== undefined ||
-                           (selectedAsset.pdDiagnostics?.offlineIndividualDefects && selectedAsset.pdDiagnostics.offlineIndividualDefects.length > 0) ||
-                           selectedAsset.pdDiagnostics?.offlineRiskLevel
-                            ? 'Result Recorded in DB Cols R–AQ'
-                            : 'No Offline Record in DB Cols R–AQ')
-                        : `${parametricTrendData.length} Recorded DB Point(s)`})
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2 text-[11px] font-bold text-purple-800 bg-white border border-purple-200 px-3 py-1.5 rounded-xl">
-                    <span>Read-Only Diagnostic Result View (Submit via Submit Log Panel)</span>
-                  </div>
-                </div>
+              {/* PAGE 4: PARAMETER TRENDS & PRPD PATTERN CHANGING ANALYSIS */}
+              {adminSuitePage === 'trends_growth' && (
+                <DiagnosticTrendsAndPrpdGrowth
+                  asset={selectedAsset}
+                  history={selectedAssetHistory}
+                />
               )}
+
+              {/* Unified Suite Metadata Footer */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-slate-200 text-[11px] text-slate-600">
+                <div className="flex flex-wrap items-center gap-2 font-mono">
+                  <span className="font-semibold text-slate-800">{selectedAsset.equipmentId}</span>
+                  <span>·</span>
+                  <span>{diagnosticTimeline.length} Recorded {diagnosticTimeline.length === 1 ? 'Inspection' : 'Inspections'}</span>
+                  <span>·</span>
+                  <span>PRPD Growth: {prpdGrowthSummary.statusLabel}</span>
+                </div>
+                <span className="text-slate-500">
+                  Read-only diagnostic view · Submit new inspections via Submit Log (Pages 2–5)
+                </span>
+              </div>
 
             </div>
           )}

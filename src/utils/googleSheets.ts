@@ -727,12 +727,12 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
         ]]
       },
       {
-        range: "'Engineering Information'!A1:M1",
+        range: "'Engineering Information'!A1:L1",
         values: [[
           'Number', 'Timestamp', 'Name of user or admin', 'Equipment ID', 'Load current (Amps)', 
           'Sheath Current(Amps)', 'Surface Temperature (Celsius)', 'External Discharge (pC)', 
           'Online PD Result', 'Online PD amplitude (pC)', 'Insulation Resistance (GOhm)', 
-          'Tan Delta Result', 'Tan delta amplitude'
+          'Tan Delta Result'
         ]]
       },
       {
@@ -785,15 +785,15 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
         ]
       },
       {
-        range: "'Engineering Information'!A2:M3",
+        range: "'Engineering Information'!A2:L3",
         values: [
           [
             1, '2026-07-15 10:35:00', 'Somsak PEA', 'N1-115kV-2018-UND-PEA-N1-UG01', 
-            '180', '12', '45', '8', 'None', '5', '12.5', 'No Action Required', '0.05'
+            '180', '12', '45', '8', 'None', '5', '12.5', 'No Action Required'
           ],
           [
             2, '2026-07-16 11:30:00', 'Somsak PEA', 'N1-115kV-2018-TER-PEA-N1-TR01', 
-            '180', '42', '58', '80', 'Corona', '75', '8.2', 'Further Study Advised', '0.18'
+            '180', '42', '58', '80', 'Corona', '75', '8.2', 'Further Study Advised'
           ]
         ]
       },
@@ -1428,7 +1428,7 @@ export function alignRowWithHeaders(headers: string[], data: Record<string, any>
     if (norm === 'onlinepdamplitudepc' || norm === 'onlinepdamplitude') return data.onlinePdAmplitude ?? defaultValues[idx] ?? '';
     if (norm === 'insulationresistancegohm' || norm === 'insulationresistance') return data.insulationResistance ?? defaultValues[idx] ?? '';
     if (norm === 'tandeltaresult' || norm === 'tandelta') return data.tanDelta ?? defaultValues[idx] ?? '';
-    if (norm === 'tandeltaamplitude') return data.tanDeltaAmplitude ?? defaultValues[idx] ?? '';
+    if (norm === 'tandeltaamplitude') return '';
 
     // Online PRPD & Offline PD Diagnostics (Tab 4 Columns K to AQ)
     if (norm === 'peanumberid' || norm === 'peanumber') return data.peaNumber ?? defaultValues[idx] ?? '';
@@ -1935,7 +1935,8 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
     const onlinePdAmplitude = parseFloat(getVal('onlinepdamplitudepc') || getVal('onlinepdamplitude') || cleanStr(row[9])) || 0;
     const insulationResistance = parseFloat(getVal('insulationresistancegohm') || getVal('insulationresistance') || cleanStr(row[10]) || cleanStr(row[9])) || 0;
     const tanDelta = (getVal('tandeltaresult') || getVal('tandelta') || cleanStr(row[11]) || cleanStr(row[10]) || 'No record') as TanDeltaResult;
-    const tanDeltaAmplitude = parseFloat(getVal('tandeltaamplitude') || cleanStr(row[12])) || 0;
+    const tanDeltaAmplitudeHeader = getVal('tandeltaamplitude');
+    const tanDeltaAmplitude = tanDeltaAmplitudeHeader ? (parseFloat(tanDeltaAmplitudeHeader) || 0) : 0;
 
     const standardEngKeys = [
       'number', 'no', 'timestamp', 'nameofuseroradmin', 'operatorname', 'operator', 'equipmentid',
@@ -2021,6 +2022,7 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
 
     const pdRawTs = getVal('timestamp') || cleanStr(row[1]);
     const onlinePrpdAmplitudeVal = parseFloat(getVal('onlinepdamplitudemvpc') || getVal('onlinepdamplitude') || cleanStr(row[12]));
+    const onlinePrpdAvgAmplitudeVal = parseFloat(getVal('onlinepdavgamplitudemvpc') || getVal('onlinepdavgamplitude') || getVal('onlineprpdavgamplitude'));
     const onlinePrpdRepetitionRateVal = parseFloat(getVal('onlinepdpulseratepps') || getVal('onlinepdrepetitionrate') || getVal('onlinepdpulserate') || cleanStr(row[13]));
     const offlineMaxDischargeVal = parseFloat(getVal('offlinemaxdischargeqmaxnc') || getVal('offlinemaxdischarge') || cleanStr(row[20]));
     const offlineInceptionVoltageVal = parseFloat(getVal('offlineinceptionvoltagekv') || getVal('offlineinceptionvoltage') || cleanStr(row[22]));
@@ -2075,8 +2077,10 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       locationType: getVal('locationtype') || cleanStr(row[8]),
       substation: getVal('substation') || cleanStr(row[9]),
       onlinePrpdImageUrl: fixDriveUrl(getVal('onlineprpdpictururl') || getVal('onlineprpdpictureurl') || getVal('onlineprpdimageurl') || cleanStr(row[10])),
+      onlinePrpdChannel: getVal('onlineprpdchannel') || getVal('onlinepdchannel') || undefined,
       onlinePrpdPhase: getVal('onlineprpdphase') || cleanStr(row[11]),
       onlinePrpdAmplitude: !isNaN(onlinePrpdAmplitudeVal) ? onlinePrpdAmplitudeVal : undefined,
+      onlinePrpdAvgAmplitude: !isNaN(onlinePrpdAvgAmplitudeVal) ? onlinePrpdAvgAmplitudeVal : undefined,
       onlinePrpdRepetitionRate: !isNaN(onlinePrpdRepetitionRateVal) ? onlinePrpdRepetitionRateVal : undefined,
       onlinePrpdPhaseRange: getVal('onlinepdphaserange') || cleanStr(row[14]),
       onlinePrpdDefectType: getVal('onlinepddefectclassification') || getVal('onlinepddefecttype') || cleanStr(row[15]),
@@ -2121,66 +2125,50 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
     pdDiagnosticsHistory[eqId].push(pdRecord);
   });
 
-  // Track chronological occurrence index per equipmentId so duplicate Tab 1 rows align with Tab 2/3/4 logs
+  // Track chronological occurrence index & consumed Tab 2/3/4 entries per equipmentId
   const eqOccurrenceCursor: Record<string, number> = {};
+  const consumedEngIndices: Record<string, Set<number>> = {};
+  const consumedVisIndices: Record<string, Set<number>> = {};
+  const consumedPdIndices: Record<string, Set<number>> = {};
+  const baseGeneralByEqId: Record<string, GeneralInformation> = {};
 
-  // Join them together and compute health index
-  const results = generals.map(gen => {
-    const occIdx = eqOccurrenceCursor[gen.equipmentId] || 0;
-    eqOccurrenceCursor[gen.equipmentId] = occIdx + 1;
+  const getTsMsSafe = (ts?: string) => {
+    if (!ts) return 0;
+    const d = new Date(ts.replace(/-/g, '/'));
+    return isNaN(d.getTime()) ? 0 : d.getTime();
+  };
 
-    const engList = engineeringsHistory[gen.equipmentId] || [];
-    const visList = visualsHistory[gen.equipmentId] || [];
-    const pdList = pdDiagnosticsHistory[gen.equipmentId] || [];
-
-    const eng = ((gen.timestamp && engList.find(e => e.timestamp === gen.timestamp)) ||
-      engList.find(e => e.number === gen.number) ||
-      engList[occIdx] ||
-      engineerings[gen.equipmentId] ||
-      {}) as Partial<EngineeringInformation>;
-
-    const vis = ((gen.timestamp && visList.find(v => v.timestamp === gen.timestamp)) ||
-      visList.find(v => v.number === gen.number) ||
-      visList[occIdx] ||
-      visuals[gen.equipmentId] ||
-      {}) as Partial<VisualInformation>;
-
-    const pd = ((gen.timestamp && pdList.find(p => p.timestamp === gen.timestamp)) ||
-      pdList.find(p => p.number === gen.number) ||
-      pdList[occIdx] ||
-      pdDiagnostics[gen.equipmentId] ||
-      {}) as Partial<PDDiagnosticInformation>;
-
+  const buildJoinedAsset = (
+    gen: GeneralInformation,
+    eng: Partial<EngineeringInformation>,
+    vis: Partial<VisualInformation>,
+    pd: Partial<PDDiagnosticInformation>,
+    pdList: PDDiagnosticInformation[]
+  ): CableAsset => {
     const { score, status } = calculateHealth(eng);
-
-    const getMs = (ts: string) => {
-      if (!ts) return 0;
-      const d = new Date(ts.replace(/-/g, '/'));
-      return isNaN(d.getTime()) ? 0 : d.getTime();
-    };
 
     let latestBy = gen.operatorName || 'System';
     let latestAt = gen.timestamp || '';
-    let maxMs = getMs(latestAt);
+    let maxMs = getTsMsSafe(latestAt);
 
-    const engMs = getMs(eng.timestamp || '');
-    if (engMs > maxMs) {
-      latestBy = eng.operatorName || 'System';
-      latestAt = eng.timestamp || '';
+    const engMs = getTsMsSafe(eng.timestamp || '');
+    if (engMs >= maxMs && eng.timestamp) {
+      latestBy = eng.operatorName || latestBy;
+      latestAt = eng.timestamp;
       maxMs = engMs;
     }
 
-    const visMs = getMs(vis.timestamp || '');
-    if (visMs > maxMs) {
-      latestBy = vis.operatorName || 'System';
-      latestAt = vis.timestamp || '';
+    const visMs = getTsMsSafe(vis.timestamp || '');
+    if (visMs >= maxMs && vis.timestamp) {
+      latestBy = vis.operatorName || latestBy;
+      latestAt = vis.timestamp;
       maxMs = visMs;
     }
 
-    const pdMs = getMs(pd.timestamp || '');
-    if (pdMs > maxMs) {
-      latestBy = pd.operatorName || 'System';
-      latestAt = pd.timestamp || '';
+    const pdMs = getTsMsSafe(pd.timestamp || '');
+    if (pdMs >= maxMs && pd.timestamp) {
+      latestBy = pd.operatorName || latestBy;
+      latestAt = pd.timestamp;
       maxMs = pdMs;
     }
 
@@ -2189,6 +2177,8 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       ...eng,
       ...vis,
       ...pd,
+      timestamp: eng.timestamp || pd.timestamp || vis.timestamp || gen.timestamp,
+      operatorName: eng.operatorName || pd.operatorName || vis.operatorName || gen.operatorName,
       pdDiagnostics: Object.keys(pd).length > 0 ? (pd as PDDiagnosticInformation) : undefined,
       pdDiagnosticsHistory: pdList.length > 0 ? pdList : undefined,
       healthScore: score,
@@ -2201,6 +2191,69 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
         ...(eng.customFields || {})
       }
     } as CableAsset;
+  };
+
+  // Join them together and compute health index
+  const results: CableAsset[] = generals.map(gen => {
+    const eqId = gen.equipmentId;
+    if (eqId && !baseGeneralByEqId[eqId]) {
+      baseGeneralByEqId[eqId] = gen;
+    }
+
+    const occIdx = eqOccurrenceCursor[eqId] || 0;
+    eqOccurrenceCursor[eqId] = occIdx + 1;
+
+    const engList = engineeringsHistory[eqId] || [];
+    const visList = visualsHistory[eqId] || [];
+    const pdList = pdDiagnosticsHistory[eqId] || [];
+
+    if (!consumedEngIndices[eqId]) consumedEngIndices[eqId] = new Set();
+    if (!consumedVisIndices[eqId]) consumedVisIndices[eqId] = new Set();
+    if (!consumedPdIndices[eqId]) consumedPdIndices[eqId] = new Set();
+
+    const pickIdx = <T extends { timestamp?: string; number?: number }>(list: T[], used: Set<number>): number => {
+      if (list.length === 0) return -1;
+      const byTs = gen.timestamp ? list.findIndex((item, i) => !used.has(i) && item.timestamp === gen.timestamp) : -1;
+      if (byTs !== -1) return byTs;
+      const byNum = list.findIndex((item, i) => !used.has(i) && item.number === gen.number);
+      if (byNum !== -1) return byNum;
+      if (occIdx < list.length && !used.has(occIdx)) return occIdx;
+      return -1;
+    };
+
+    const engIdx = pickIdx(engList, consumedEngIndices[eqId]);
+    if (engIdx !== -1) consumedEngIndices[eqId].add(engIdx);
+    const eng = (engIdx !== -1 ? engList[engIdx] : (engineerings[eqId] || {})) as Partial<EngineeringInformation>;
+
+    const visIdx = pickIdx(visList, consumedVisIndices[eqId]);
+    if (visIdx !== -1) consumedVisIndices[eqId].add(visIdx);
+    const vis = (visIdx !== -1 ? visList[visIdx] : (visuals[eqId] || {})) as Partial<VisualInformation>;
+
+    const pdIdx = pickIdx(pdList, consumedPdIndices[eqId]);
+    if (pdIdx !== -1) consumedPdIndices[eqId].add(pdIdx);
+    const pd = (pdIdx !== -1 ? pdList[pdIdx] : (pdDiagnostics[eqId] || {})) as Partial<PDDiagnosticInformation>;
+
+    return buildJoinedAsset(gen, eng, vis, pd, pdList);
+  });
+
+  // Preserve any extra chronological Tab 2 / Tab 3 / Tab 4 inspection rows that lacked a duplicate Tab 1 row
+  Object.keys(baseGeneralByEqId).forEach(eqId => {
+    const baseGen = baseGeneralByEqId[eqId];
+    const engList = engineeringsHistory[eqId] || [];
+    const visList = visualsHistory[eqId] || [];
+    const pdList = pdDiagnosticsHistory[eqId] || [];
+
+    const remEng = engList.filter((_, i) => !consumedEngIndices[eqId]?.has(i));
+    const remVis = visList.filter((_, i) => !consumedVisIndices[eqId]?.has(i));
+    const remPd = pdList.filter((_, i) => !consumedPdIndices[eqId]?.has(i));
+
+    const extraCount = Math.max(remEng.length, remVis.length, remPd.length);
+    for (let k = 0; k < extraCount; k++) {
+      const eng = (remEng[k] || {}) as Partial<EngineeringInformation>;
+      const vis = (remVis[k] || {}) as Partial<VisualInformation>;
+      const pd = (remPd[k] || {}) as Partial<PDDiagnosticInformation>;
+      results.push(buildJoinedAsset(baseGen, eng, vis, pd, pdList));
+    }
   });
 
   // Ensure each asset entry in General Information is preserved and assigned regional sector metadata
@@ -3758,6 +3811,219 @@ export async function migrateAll12GoogleSheetsEquipmentIds(accessToken: string):
     totalSpreadsheets,
     totalUpdates,
     areaBreakdown
+  };
+}
+
+export interface ColumnMRemovalSheetResult {
+  spreadsheetId: string;
+  title: string;
+  status: 'removed' | 'already_clean' | 'error';
+  removedColumnIndex?: number;
+  message?: string;
+}
+
+/**
+ * Removes legacy Column M ("Tan delta amplitude") from Tab 2 ("Engineering Information")
+ * across all 12 regional Google Sheets files safely (verifying header match before deleting dimension).
+ */
+export async function removeColumnMFromAll12EngineeringSheets(
+  accessToken?: string | null,
+  knownSpreadsheetIds: string[] = []
+): Promise<{
+  totalChecked: number;
+  removedCount: number;
+  alreadyCleanCount: number;
+  failedCount: number;
+  results: ColumnMRemovalSheetResult[];
+}> {
+  const token = getEffectiveGoogleToken(accessToken);
+  const candidateIds = new Set<string>(
+    knownSpreadsheetIds.map(id => (id || '').trim()).filter(Boolean)
+  );
+
+  if (token) {
+    try {
+      const masterMap = await getMasterSpreadsheetsMap(token);
+      Object.values(masterMap.spreadsheets || {}).forEach(id => {
+        if (id && id.trim()) candidateIds.add(id.trim());
+      });
+    } catch (e) {
+      console.warn('Could not read master spreadsheets map during Col M removal:', e);
+    }
+
+    try {
+      const driveList = await listSpreadsheets(token);
+      driveList.forEach(f => {
+        if (f.id && /PEA\s+Cable\s+Asset\s+Database/i.test(f.name)) {
+          candidateIds.add(f.id.trim());
+        }
+      });
+    } catch (e) {
+      console.warn('Could not list Drive spreadsheets during Col M removal:', e);
+    }
+  }
+
+  // 1. Primary path: server-side proxy (supports Admin delegated token & Service Account + Firestore discovery of all 12 sheets)
+  try {
+    const authHeaders = await getAuthHeadersForApi().catch(() => ({} as Record<string, string>));
+    const res = await fetch('/api/sheets/remove-engineering-col-m', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders
+      },
+      body: JSON.stringify({
+        spreadsheetIds: Array.from(candidateIds),
+        token: token || undefined,
+        userEmail: authHeaders['x-pea-user-email'] || undefined
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) {
+      return {
+        totalChecked: data.totalChecked ?? 0,
+        removedCount: data.removedCount ?? 0,
+        alreadyCleanCount: data.alreadyCleanCount ?? 0,
+        failedCount: data.failedCount ?? 0,
+        results: Array.isArray(data.results) ? data.results : []
+      };
+    }
+
+    if (res.status === 403 || res.status === 401) {
+      throw new Error(data?.error || 'Admin authorization required to modify regional spreadsheet columns.');
+    }
+    if (!token) {
+      throw new Error(data?.error || `Server returned HTTP ${res.status} while removing Column M.`);
+    }
+  } catch (proxyErr: any) {
+    if (!token) {
+      throw proxyErr;
+    }
+    console.warn('Server Col M removal fallback to direct Sheets API:', proxyErr?.message);
+  }
+
+  // 2. Direct client Google Sheets API fallback when browser Google OAuth token is present
+  if (!token) {
+    throw new Error('No active Google OAuth token or Admin session available.');
+  }
+
+  const results: ColumnMRemovalSheetResult[] = [];
+  for (const spId of Array.from(candidateIds)) {
+    let spTitle = spId;
+    try {
+      const metaRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}?fields=properties.title,sheets.properties`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!metaRes.ok) {
+        const errData = await metaRes.json().catch(() => ({}));
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          status: 'error',
+          message: errData?.error?.message || `HTTP ${metaRes.status}`
+        });
+        continue;
+      }
+
+      const meta = await metaRes.json();
+      spTitle = meta?.properties?.title || spId;
+      const sheets = meta?.sheets || [];
+      const engSheet = sheets.find((s: any) => {
+        const t = (s?.properties?.title || '').toLowerCase().trim();
+        return t.includes('engineering') || t === 'sheet2';
+      });
+
+      if (!engSheet?.properties) {
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          status: 'error',
+          message: 'Engineering Information tab not found'
+        });
+        continue;
+      }
+
+      const engTitle = engSheet.properties.title;
+      const engSheetId = engSheet.properties.sheetId;
+
+      const hdrRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${engTitle}'!A1:AZ1`)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const hdrData = await hdrRes.json().catch(() => ({}));
+      const headers: string[] = hdrData?.values?.[0] || [];
+      const colIdx = headers.findIndex(h => normalizeHeader(h) === 'tandeltaamplitude');
+
+      if (colIdx === -1) {
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          status: 'already_clean',
+          message: 'Column "Tan delta amplitude" already absent'
+        });
+        continue;
+      }
+
+      const delRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            requests: [
+              {
+                deleteDimension: {
+                  range: {
+                    sheetId: engSheetId,
+                    dimension: 'COLUMNS',
+                    startIndex: colIdx,
+                    endIndex: colIdx + 1
+                  }
+                }
+              }
+            ]
+          })
+        }
+      );
+
+      if (!delRes.ok) {
+        const delErr = await delRes.json().catch(() => ({}));
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          status: 'error',
+          message: delErr?.error?.message || `HTTP ${delRes.status}`
+        });
+        continue;
+      }
+
+      results.push({
+        spreadsheetId: spId,
+        title: spTitle,
+        status: 'removed',
+        removedColumnIndex: colIdx
+      });
+    } catch (err: any) {
+      results.push({
+        spreadsheetId: spId,
+        title: spTitle,
+        status: 'error',
+        message: err?.message || 'Unexpected error'
+      });
+    }
+  }
+
+  return {
+    totalChecked: results.length,
+    removedCount: results.filter(r => r.status === 'removed').length,
+    alreadyCleanCount: results.filter(r => r.status === 'already_clean').length,
+    failedCount: results.filter(r => r.status === 'error').length,
+    results
   };
 }
 

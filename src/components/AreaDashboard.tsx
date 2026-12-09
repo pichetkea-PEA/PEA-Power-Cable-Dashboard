@@ -616,19 +616,19 @@ ${assetList || '- All monitored equipment are operating within normal baseline l
             {/* Draw beautiful custom bar graphs for the top 5 assets by Tan Delta amplitude */}
             <div className="space-y-3 overflow-y-auto pr-1 flex-1">
               {filteredAssets
-                .filter(a => a.tanDeltaAmplitude !== undefined && a.tanDeltaAmplitude > 0)
-                .sort((a, b) => (b.tanDeltaAmplitude || 0) - (a.tanDeltaAmplitude || 0))
+                .filter(a => ((a.pdDiagnostics?.tdStage2Mean ?? a.tdStage2Mean ?? a.tanDeltaAmplitude) || 0) > 0)
+                .sort((a, b) => ((b.pdDiagnostics?.tdStage2Mean ?? b.tdStage2Mean ?? b.tanDeltaAmplitude) || 0) - ((a.pdDiagnostics?.tdStage2Mean ?? a.tdStage2Mean ?? a.tanDeltaAmplitude) || 0))
                 .slice(0, 5)
                 .map(a => {
-                  const val = a.tanDeltaAmplitude || 0;
-                  const maxVal = Math.max(...filteredAssets.map(x => x.tanDeltaAmplitude || 0), 1.0);
+                  const val = (a.pdDiagnostics?.tdStage2Mean ?? a.tdStage2Mean ?? a.tanDeltaAmplitude) || 0;
+                  const maxVal = Math.max(...filteredAssets.map(x => (x.pdDiagnostics?.tdStage2Mean ?? x.tdStage2Mean ?? x.tanDeltaAmplitude) || 0), 1.0);
                   const percent = Math.min(100, Math.round((val / maxVal) * 100));
                   let barColor = 'bg-emerald-500';
                   let textColor = 'text-emerald-700 bg-emerald-50';
-                  if (val > 1.0) {
+                  if (val > 4.0) {
                     barColor = 'bg-rose-500';
                     textColor = 'text-rose-700 bg-rose-50';
-                  } else if (val > 0.3) {
+                  } else if (val > 1.5) {
                     barColor = 'bg-amber-500';
                     textColor = 'text-amber-700 bg-amber-50';
                   }
@@ -645,13 +645,13 @@ ${assetList || '- All monitored equipment are operating within normal baseline l
                       </div>
                       <div className="w-[75px] text-right shrink-0">
                         <span className={`text-xs font-black px-2 py-0.5 rounded-sm ${textColor}`}>
-                          {val.toFixed(2)}%
+                          {val.toFixed(2)}
                         </span>
                       </div>
                     </div>
                   );
                 })}
-              {filteredAssets.filter(a => (a.tanDeltaAmplitude || 0) > 0).length === 0 && (
+              {filteredAssets.filter(a => ((a.pdDiagnostics?.tdStage2Mean ?? a.tdStage2Mean ?? a.tanDeltaAmplitude) || 0) > 0).length === 0 && (
                 <div className="h-full flex items-center justify-center text-xs text-gray-400 italic">
                   No active dielectric loss factor telemetry recorded in this region
                 </div>

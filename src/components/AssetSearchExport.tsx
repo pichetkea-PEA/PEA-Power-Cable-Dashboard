@@ -306,7 +306,6 @@ export default function AssetSearchExport({
       'Online PD Amplitude (mV)',
       'Insulation Resistance (GΩ)',
       'Tan Delta Result',
-      'Tan Delta Amplitude (%)',
       'Latest Updated By',
       'Latest Updated At'
     ];
@@ -382,7 +381,6 @@ export default function AssetSearchExport({
         escapeVal(asset.onlinePdAmplitude ?? 'N/A'),
         escapeVal(asset.insulationResistance ?? 'N/A'),
         escapeVal(asset.tanDelta ?? 'No record'),
-        escapeVal(asset.tanDeltaAmplitude ?? 'N/A'),
         escapeVal(asset.latestUpdatedBy || asset.operatorName || 'System'),
         escapeVal(asset.latestUpdatedAt || asset.timestamp || 'N/A')
       ];

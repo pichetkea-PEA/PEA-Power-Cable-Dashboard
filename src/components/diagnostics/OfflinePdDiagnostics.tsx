@@ -1,10 +1,11 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   CableAsset,
   CableTopologyNode,
   OfflineIndividualDefect
 } from '../../types';
+import { buildDiagnosticTimeline } from '../../utils/prpdGrowthAnalysis';
 import {
   FileText,
   AlertTriangle,
@@ -18,7 +19,9 @@ import {
   QrCode,
   TrendingUp,
   Maximize2,
-  Database
+  Database,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -35,6 +38,7 @@ import {
 
 interface OfflinePdDiagnosticsProps {
   asset: CableAsset;
+  history?: CableAsset[];
   onSelectRiskAsset?: (assetId: string) => void;
 }
 
@@ -80,84 +84,98 @@ function toAbsoluteUrl(url: string): string {
   return url;
 }
 
-export default function OfflinePdDiagnostics({ asset }: OfflinePdDiagnosticsProps) {
-  const diag = asset.pdDiagnostics || {};
+export default function OfflinePdDiagnostics({ asset, history = [] }: OfflinePdDiagnosticsProps) {
+  const timeline = useMemo(() => buildDiagnosticTimeline(asset, history), [asset, history]);
+  const offlineTimeline = useMemo(() => {
+    const withOffline = timeline.filter((pt) => pt.hasOfflinePd);
+    return withOffline.length > 0 ? withOffline : timeline;
+  }, [timeline]);
 
-  // Extract Columns R - AQ cleanly from pdDiagnostics or top-level asset
+  const [selectedOfflineIdx, setSelectedOfflineIdx] = useState<number>(Math.max(0, offlineTimeline.length - 1));
+
+  useEffect(() => {
+    setSelectedOfflineIdx(Math.max(0, offlineTimeline.length - 1));
+  }, [asset.equipmentId, offlineTimeline.length]);
+
+  const activePoint = offlineTimeline[selectedOfflineIdx] || offlineTimeline[offlineTimeline.length - 1] || null;
+  const activeAssetSnapshot = activePoint?.rawAsset || asset;
+  const diag = activePoint?.rawPd || activeAssetSnapshot.pdDiagnostics || asset.pdDiagnostics || {};
+
+  // Extract Columns R - AQ cleanly from selected inspection's pdDiagnostics or asset snapshot
   const record = useMemo(() => {
     const pdfUrl =
       diag.offlinePdfReportUrl ||
       diag.offlinePdfUrl ||
-      asset.offlinePdfReportUrl ||
-      asset.offlinePdfUrl ||
+      activeAssetSnapshot.offlinePdfReportUrl ||
+      activeAssetSnapshot.offlinePdfUrl ||
       '';
     const pdfName =
       diag.offlinePdfReportName ||
       diag.offlinePdfName ||
-      asset.offlinePdfReportName ||
+      activeAssetSnapshot.offlinePdfReportName ||
       (pdfUrl ? 'Offline_Diagnostic_Report.pdf' : '');
-    const testVoltage = diag.offlineTestVoltage || asset.offlineTestVoltage || '';
+    const testVoltage = diag.offlineTestVoltage || activeAssetSnapshot.offlineTestVoltage || '';
     const maxDischargeNc =
       diag.offlineMaxDischarge ??
       diag.offlineMaxApparentCharge ??
-      asset.offlineMaxDischarge ??
-      asset.offlineMaxApparentCharge;
-    const defectLocation = diag.offlineDefectLocation || asset.offlineDefectLocation || '';
-    const inceptionVoltage = diag.offlineInceptionVoltage ?? asset.offlineInceptionVoltage;
+      activeAssetSnapshot.offlineMaxDischarge ??
+      activeAssetSnapshot.offlineMaxApparentCharge;
+    const defectLocation = diag.offlineDefectLocation || activeAssetSnapshot.offlineDefectLocation || '';
+    const inceptionVoltage = diag.offlineInceptionVoltage ?? activeAssetSnapshot.offlineInceptionVoltage;
     const defectClassification =
       diag.offlineDefectClassification ||
       diag.offlineDefectType ||
-      asset.offlineDefectClassification ||
+      activeAssetSnapshot.offlineDefectClassification ||
       '';
     const ieeeVerdict =
       diag.offlineIeeeVerdict ||
       diag.offlineIeeeStatus ||
-      asset.offlineIeeeVerdict ||
+      activeAssetSnapshot.offlineIeeeVerdict ||
       '';
     const riskLevel =
       diag.offlineRiskLevel ||
       diag.offlineRiskMatrixLevel ||
-      asset.offlineRiskLevel ||
+      activeAssetSnapshot.offlineRiskLevel ||
       '';
     const diagnosticSummary =
       diag.diagnosticSummary ||
       diag.summaryAnalysis ||
       diag.diagnosticNotes ||
-      asset.diagnosticSummary ||
-      asset.pdDiagnosticSummary ||
+      activeAssetSnapshot.diagnosticSummary ||
+      activeAssetSnapshot.pdDiagnosticSummary ||
       '';
 
-    const testDate = diag.offlineTestDate || asset.offlineTestDate || '';
-    const cableLengthRaw = diag.offlineCableLengthM ?? asset.offlineCableLengthM;
+    const testDate = diag.offlineTestDate || activeAssetSnapshot.offlineTestDate || '';
+    const cableLengthRaw = diag.offlineCableLengthM ?? activeAssetSnapshot.offlineCableLengthM;
     const rawTopology = safeParseJsonArray<CableTopologyNode>(
       diag.offlineTopology ??
         diag.offlineTopologyJson ??
-        asset.offlineTopology ??
-        asset.offlineTopologyJson
+        activeAssetSnapshot.offlineTopology ??
+        activeAssetSnapshot.offlineTopologyJson
     );
     const rawDefects = safeParseJsonArray<OfflineIndividualDefect>(
       diag.offlineIndividualDefects ??
         diag.offlineIndividualDefectsJson ??
-        asset.offlineIndividualDefects ??
-        asset.offlineIndividualDefectsJson
+        activeAssetSnapshot.offlineIndividualDefects ??
+        activeAssetSnapshot.offlineIndividualDefectsJson
     );
 
     const numberOfDefects =
       diag.offlineNumberOfDefects ??
-      asset.offlineNumberOfDefects ??
+      activeAssetSnapshot.offlineNumberOfDefects ??
       (rawDefects.length > 0 ? rawDefects.length : undefined);
 
-    const tdStage1Kv = diag.tdStage1VoltageKv ?? asset.tdStage1VoltageKv;
-    const tdStage1Mean = diag.tdStage1Mean ?? asset.tdStage1Mean;
-    const tdStage1Sdtd = diag.tdStage1Sdtd ?? asset.tdStage1Sdtd;
-    const tdStage2Kv = diag.tdStage2VoltageKv ?? asset.tdStage2VoltageKv;
-    const tdStage2Mean = diag.tdStage2Mean ?? asset.tdStage2Mean;
-    const tdStage2Sdtd = diag.tdStage2Sdtd ?? asset.tdStage2Sdtd;
-    const tdStage3Kv = diag.tdStage3VoltageKv ?? asset.tdStage3VoltageKv;
-    const tdStage3Mean = diag.tdStage3Mean ?? asset.tdStage3Mean;
-    const tdStage3Sdtd = diag.tdStage3Sdtd ?? asset.tdStage3Sdtd;
-    const tdDeltaTipUp = diag.tdDeltaTipUp ?? asset.tdDeltaTipUp;
-    const tdIeee4002Criteria = diag.tdIeee4002Criteria || asset.tdIeee4002Criteria || '';
+    const tdStage1Kv = diag.tdStage1VoltageKv ?? activeAssetSnapshot.tdStage1VoltageKv;
+    const tdStage1Mean = diag.tdStage1Mean ?? activeAssetSnapshot.tdStage1Mean;
+    const tdStage1Sdtd = diag.tdStage1Sdtd ?? activeAssetSnapshot.tdStage1Sdtd;
+    const tdStage2Kv = diag.tdStage2VoltageKv ?? activeAssetSnapshot.tdStage2VoltageKv;
+    const tdStage2Mean = diag.tdStage2Mean ?? activeAssetSnapshot.tdStage2Mean;
+    const tdStage2Sdtd = diag.tdStage2Sdtd ?? activeAssetSnapshot.tdStage2Sdtd;
+    const tdStage3Kv = diag.tdStage3VoltageKv ?? activeAssetSnapshot.tdStage3VoltageKv;
+    const tdStage3Mean = diag.tdStage3Mean ?? activeAssetSnapshot.tdStage3Mean;
+    const tdStage3Sdtd = diag.tdStage3Sdtd ?? activeAssetSnapshot.tdStage3Sdtd;
+    const tdDeltaTipUp = diag.tdDeltaTipUp ?? activeAssetSnapshot.tdDeltaTipUp;
+    const tdIeee4002Criteria = diag.tdIeee4002Criteria || activeAssetSnapshot.tdIeee4002Criteria || '';
 
     const hasTanDelta =
       tdStage1Mean !== undefined ||
@@ -220,7 +238,7 @@ export default function OfflinePdDiagnostics({ asset }: OfflinePdDiagnosticsProp
       tdDeltaTipUp,
       tdIeee4002Criteria
     };
-  }, [diag, asset]);
+  }, [diag, activeAssetSnapshot]);
 
   // Normalize individual defects (from Col AQ, or scalar fallback from Cols U-X if AQ is empty)
   const defects: NormalizedDefectItem[] = useMemo(() => {
@@ -553,35 +571,72 @@ export default function OfflinePdDiagnostics({ asset }: OfflinePdDiagnosticsProp
   return (
     <div className="space-y-6 animate-fadeIn" id="offline-pd-diagnostics-root">
       {/* Header & DB Overview Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white rounded-2xl p-6 shadow-md">
-        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-slate-800 pb-5">
+      <div className="bg-slate-900 text-white rounded-xl p-5 border border-slate-800">
+        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-slate-800 pb-4">
           <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="bg-indigo-500/30 text-indigo-200 border border-indigo-400/30 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full flex items-center gap-1">
-                <Compass className="w-3 h-3 text-indigo-300" />
-                Page 3 : Offline PD, Tan Delta & 3x3 Risk Matrix (DB Tab 4 Cols R–AQ)
-              </span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
+              <span className="font-semibold text-indigo-300">Wizard Step 5 · Offline PD, Tan Delta & 3×3 Risk (Tab 4 Cols R–AQ)</span>
               {record.testDate && (
-                <span className="bg-purple-500/20 text-purple-200 border border-purple-400/30 text-[10px] font-bold px-2 py-0.5 rounded-full">
-                  Test Date (Col AB): {record.testDate}
-                </span>
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-slate-300">Test Date: {record.testDate}</span>
+                </>
+              )}
+              {activePoint?.timestamp && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-slate-400">Logged: {activePoint.timestamp}</span>
+                </>
               )}
             </div>
-            <h3 className="text-xl font-black tracking-tight">
+            <h3 className="text-lg font-bold tracking-tight">
               Cable Topology PD Localization, Tan Delta & 3x3 Risk Matrix
             </h3>
-            <p className="text-xs text-slate-300/80 max-w-2xl">
-              Live database inspection displaying recorded cable circuit topology, VLF offline partial discharge pinpointing, 3-stage Tan Delta (IEEE 400.2-2024) criteria, and asset failure risk matrix for <span className="font-mono font-bold text-white">{asset.equipmentId}</span>.
+            <p className="text-xs text-slate-400 max-w-2xl">
+              Recorded cable circuit topology, VLF offline partial discharge pinpointing, 3-stage Tan Delta (IEEE 400.2-2024) criteria, and failure risk matrix for <span className="font-mono font-bold text-white">{asset.equipmentId}</span>.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 self-stretch sm:self-auto">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {offlineTimeline.length > 1 && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedOfflineIdx(i => Math.max(0, i - 1))}
+                  disabled={selectedOfflineIdx === 0}
+                  className="p-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+                  title="Older offline test record"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <select
+                  value={selectedOfflineIdx}
+                  onChange={(e) => setSelectedOfflineIdx(Number(e.target.value))}
+                  className="bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                >
+                  {offlineTimeline.map((pt, idx) => (
+                    <option key={pt.id} value={idx}>
+                      #{idx + 1} · {pt.offlineTestDate || pt.shortDate}{idx === offlineTimeline.length - 1 ? ' [Latest]' : idx === 0 ? ' [Baseline]' : ''}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setSelectedOfflineIdx(i => Math.min(offlineTimeline.length - 1, i + 1))}
+                  disabled={selectedOfflineIdx === offlineTimeline.length - 1}
+                  className="p-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+                  title="Newer offline test record"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
             {record.pdfUrl ? (
               <a
                 href={record.pdfUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
+                className="bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <FileText className="w-3.5 h-3.5" />
                 <span>Open PDF Report (Col R)</span>
@@ -590,16 +645,12 @@ export default function OfflinePdDiagnostics({ asset }: OfflinePdDiagnosticsProp
               <button
                 type="button"
                 onClick={() => setViewPdfModal(true)}
-                className="bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
+                className="bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <FileText className="w-3.5 h-3.5" />
-                <span>View Recorded DB Summary</span>
+                <span>View DB Summary</span>
               </button>
             )}
-            <span className="bg-slate-800 text-emerald-300 border border-slate-700 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Result View Only</span>
-            </span>
           </div>
         </div>
 
@@ -897,6 +948,7 @@ export default function OfflinePdDiagnostics({ asset }: OfflinePdDiagnosticsProp
                       <img
                         src={d.prpdImageUrl}
                         alt={`Defect #${d.defectNumber} PRPD`}
+                        referrerPolicy="no-referrer"
                         className="max-h-full w-auto object-contain"
                       />
                       <span className="absolute bottom-1.5 right-1.5 bg-black/70 text-white text-[9px] font-bold px-2 py-0.5 rounded flex items-center gap-1 opacity-80 group-hover:opacity-100">
@@ -1397,6 +1449,7 @@ export default function OfflinePdDiagnostics({ asset }: OfflinePdDiagnosticsProp
               <img
                 src={prpdLightbox.prpdImageUrl}
                 alt={`Defect #${prpdLightbox.defectNumber} PRPD`}
+                referrerPolicy="no-referrer"
                 className="max-h-[60vh] w-auto object-contain rounded-lg"
               />
             </div>

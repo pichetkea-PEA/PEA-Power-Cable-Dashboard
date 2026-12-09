@@ -52,7 +52,9 @@ import {
   QrCode,
   ShieldCheck,
   Lock,
-  Copy
+  Copy,
+  Minimize2,
+  Maximize2
 } from 'lucide-react';
 
 interface AdminDashboardProps {
@@ -63,7 +65,13 @@ interface AdminDashboardProps {
   isMigratingIds?: boolean;
 }
 
-export default function AdminDashboard({ assets, spreadsheetId, onRefresh, onMigrateEquipmentIds, isMigratingIds }: AdminDashboardProps) {
+export default function AdminDashboard({
+  assets,
+  spreadsheetId,
+  onRefresh,
+  onMigrateEquipmentIds,
+  isMigratingIds
+}: AdminDashboardProps) {
   // Filters State
   const [filters, setFilters] = useState<DashboardFilters>({
     area: 'All',
@@ -79,6 +87,8 @@ export default function AdminDashboard({ assets, spreadsheetId, onRefresh, onMig
 
   // Health chart filter inside card
   const [healthChartEqType, setHealthChartEqType] = useState<string>('All');
+  // Minimize toggle for Multi-Level System Filter + KPI Summary Row
+  const [isFilterSectionMinimized, setIsFilterSectionMinimized] = useState<boolean>(false);
 
   // Selected Asset for modal detail
   const [selectedAsset, setSelectedAsset] = useState<CableAsset | null>(null);
@@ -168,9 +178,13 @@ export default function AdminDashboard({ assets, spreadsheetId, onRefresh, onMig
     if (total === 0) {
       return { total: 0, redCount: 0, orangeCount: 0, yellowCount: 0, greenCount: 0, avgHealth: 100 };
     }
-    let red = 0, orange = 0, yellow = 0, green = 0, scoreSum = 0;
+    let red = 0, orange = 0, yellow = 0, green = 0, scoreSum = 0, validScoreCount = 0;
     filteredAssets.forEach(a => {
-      scoreSum += a.healthScore;
+      const numericScore = Number(a.healthScore);
+      if (Number.isFinite(numericScore)) {
+        scoreSum += numericScore;
+        validScoreCount++;
+      }
       if (a.healthStatus === 'Red') red++;
       else if (a.healthStatus === 'Orange') orange++;
       else if (a.healthStatus === 'Yellow') yellow++;
@@ -182,7 +196,7 @@ export default function AdminDashboard({ assets, spreadsheetId, onRefresh, onMig
       orangeCount: orange,
       yellowCount: yellow,
       greenCount: green,
-      avgHealth: Math.round(scoreSum / total)
+      avgHealth: validScoreCount > 0 ? Math.round(scoreSum / validScoreCount) : 100
     };
   }, [filteredAssets]);
 
@@ -616,34 +630,71 @@ Focus field teams in regional sectors with the highest density of critical cable
         </div>
       )}
 
-      {/* Filters Card */}
-      <div className="bg-white rounded-2xl border border-gray-100 shadow-xs p-3.5 sm:p-4" id="admin-filters-card">
-        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-gray-100 pb-2 mb-2.5 gap-2">
-          <div className="flex items-center gap-1.5">
-            <Sliders className="w-4 h-4 text-purple-700" />
-            <h3 className="text-xs font-bold text-gray-900 uppercase tracking-wider">Multi-Level System Filter</h3>
+      {/* Filters Card & KPI Summary Row (Collapsible via Minimize button) */}
+      {isFilterSectionMinimized ? (
+        <div
+          className="bg-white rounded-2xl border border-gray-100 shadow-xs px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+          id="admin-filters-card"
+        >
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-1.5">
+              <Sliders className="w-4 h-4 text-purple-700 shrink-0" />
+              <h3 className="text-xs font-bold text-gray-900 uppercase tracking-wider">
+                Multi-Level System Filter &amp; Summary
+              </h3>
+            </div>
+            <span className="text-[11px] font-mono text-gray-500">
+              {metrics.total} Assets · {metrics.redCount} Red · {metrics.orangeCount} Orange · Avg {metrics.avgHealth}%
+            </span>
           </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {onMigrateEquipmentIds && (
-              <button
-                onClick={onMigrateEquipmentIds}
-                disabled={isMigratingIds}
-                className="flex items-center gap-1 text-[11px] bg-purple-50 text-purple-700 hover:bg-purple-100 border border-purple-200 px-2.5 py-1 rounded-lg font-semibold cursor-pointer disabled:opacity-50 transition-all"
-                title="Scan and revise Column AG Equipment IDs in all 12 Google Sheets according to the latest PEA rules"
-              >
-                <FileSpreadsheet className="w-3 h-3 text-purple-600" />
-                {isMigratingIds ? 'Updating 12 Sheets...' : 'Update Column AG (Equipment ID) All 12 Sheets'}
-              </button>
-            )}
-            <button 
-              onClick={handleResetFilters}
-              className="flex items-center gap-1 text-[11px] text-purple-700 hover:text-purple-900 font-semibold cursor-pointer"
-            >
-              <RefreshCw className="w-3 h-3" />
-              Reset
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setIsFilterSectionMinimized(false)}
+            className="flex items-center gap-1 text-[11px] bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0"
+            title="Show Multi-Level System Filter and KPI Summary Cards"
+          >
+            <Maximize2 className="w-3 h-3" />
+            <span>Expand</span>
+          </button>
         </div>
+      ) : (
+        <>
+          <div className="bg-white rounded-2xl border border-gray-100 shadow-xs p-3.5 sm:p-4" id="admin-filters-card">
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b border-gray-100 pb-2 mb-2.5 gap-2">
+              <div className="flex items-center gap-1.5">
+                <Sliders className="w-4 h-4 text-purple-700" />
+                <h3 className="text-xs font-bold text-gray-900 uppercase tracking-wider">Multi-Level System Filter</h3>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {onMigrateEquipmentIds && (
+                  <button
+                    onClick={onMigrateEquipmentIds}
+                    disabled={isMigratingIds}
+                    className="flex items-center gap-1 text-[11px] bg-purple-50 text-purple-700 hover:bg-purple-100 border border-purple-200 px-2.5 py-1 rounded-lg font-semibold cursor-pointer disabled:opacity-50 transition-all whitespace-nowrap shrink-0"
+                    title="Scan and revise Column AG Equipment IDs in all 12 Google Sheets according to the latest PEA rules"
+                  >
+                    <FileSpreadsheet className="w-3 h-3 text-purple-600" />
+                    {isMigratingIds ? 'Updating 12 Sheets...' : 'Update Column AG (Equipment ID) All 12 Sheets'}
+                  </button>
+                )}
+                <button 
+                  onClick={handleResetFilters}
+                  className="flex items-center gap-1 text-[11px] text-purple-700 hover:text-purple-900 font-semibold cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsFilterSectionMinimized(true)}
+                  className="flex items-center gap-1 text-[11px] bg-gray-50 hover:bg-gray-100 text-gray-700 border border-gray-200 px-2.5 py-1 rounded-lg font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                  title="Minimize Multi-Level System Filter and KPI Summary Cards"
+                >
+                  <Minimize2 className="w-3 h-3" />
+                  <span>Minimize</span>
+                </button>
+              </div>
+            </div>
 
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2.5">
           {/* Area Filter */}
@@ -846,6 +897,8 @@ Focus field teams in regional sectors with the highest density of critical cable
           </div>
         </div>
       </div>
+      </>
+      )}
 
       {/* Main Map & Critical Assets Panel Row */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6" id="admin-map-critical-row">

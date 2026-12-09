@@ -1,22 +1,25 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { CableAsset } from '../../types';
+import { buildDiagnosticTimeline, DiagnosticTimelinePoint } from '../../utils/prpdGrowthAnalysis';
 import {
   Layers,
   ZoomIn,
   ZoomOut,
   RotateCcw,
-  Sparkles,
   Activity,
   Radio,
   AlertTriangle,
   CheckCircle2,
   Info,
   Maximize2,
-  ExternalLink
+  ExternalLink,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 
 interface OnlinePrpdDiagnosticsProps {
   asset: CableAsset;
+  history?: CableAsset[];
   onEditDiagnostics?: () => void;
   googleToken?: string;
   spreadsheetId?: string;
@@ -27,7 +30,8 @@ interface OnlinePrpdDiagnosticsProps {
 export type PrpdPresetId = 'asset_telemetry' | 'benchmark_hfct' | 'benchmark_direct';
 
 export default function OnlinePrpdDiagnostics({
-  asset
+  asset,
+  history = []
 }: OnlinePrpdDiagnosticsProps) {
   // Determine if asset is 3-phase (RMU, Unit Substation, Switchgear) or single phase
   const isThreePhaseAsset = useMemo(() => {
@@ -41,30 +45,54 @@ export default function OnlinePrpdDiagnostics({
     );
   }, [asset.equipmentType]);
 
-  const diag = asset.pdDiagnostics || {};
-  const resolvedPrpdImage = diag.onlinePrpdImageUrl || asset.onlinePrpdImageUrl || null;
-  const resolvedPhase = diag.onlinePrpdPhase || asset.onlinePrpdPhase || '';
+  // Build full chronological timeline from history + asset + pdDiagnosticsHistory
+  const timeline = useMemo(() => buildDiagnosticTimeline(asset, history), [asset, history]);
+  const onlineTimeline = useMemo(() => {
+    const withPrpd = timeline.filter((pt) => pt.hasOnlinePrpd);
+    return withPrpd.length > 0 ? withPrpd : timeline;
+  }, [timeline]);
+
+  const [selectedLogIdx, setSelectedLogIdx] = useState<number>(Math.max(0, onlineTimeline.length - 1));
+
+  useEffect(() => {
+    setSelectedLogIdx(Math.max(0, onlineTimeline.length - 1));
+  }, [asset.equipmentId, onlineTimeline.length]);
+
+  const activePoint: DiagnosticTimelinePoint | null =
+    onlineTimeline[selectedLogIdx] || onlineTimeline[onlineTimeline.length - 1] || null;
+
+  const diag = activePoint?.rawPd || asset.pdDiagnostics || {};
+  const resolvedPrpdImage = activePoint?.onlinePrpdImageUrl || diag.onlinePrpdImageUrl || asset.onlinePrpdImageUrl || null;
+  const resolvedChannel = activePoint?.onlinePrpdChannel || diag.onlinePrpdChannel || '';
+  const resolvedPhase = activePoint?.onlinePrpdPhase || diag.onlinePrpdPhase || asset.onlinePrpdPhase || '';
+  const resolvedChannelPhase = [resolvedChannel, resolvedPhase].filter(Boolean).join(' · ');
   const resolvedAmplitude =
+    activePoint?.onlinePrpdPeakAmplitude ??
     diag.onlinePrpdAmplitude ??
     diag.onlinePrpdPeakCharge ??
     asset.onlinePrpdAmplitude ??
     asset.onlinePrpdPeakCharge ??
     asset.onlinePdAmplitude;
+  const resolvedAvgAmplitude = activePoint?.onlinePrpdAvgAmplitude ?? diag.onlinePrpdAvgAmplitude ?? null;
   const resolvedPulseRate =
+    activePoint?.onlinePrpdPulseRate ??
     diag.onlinePrpdRepetitionRate ??
     diag.onlinePrpdPulseRate ??
     asset.onlinePrpdRepetitionRate ??
     asset.onlinePrpdPulseRate;
-  const resolvedPhaseRange = diag.onlinePrpdPhaseRange || asset.onlinePrpdPhaseRange || '';
-  const resolvedDefectType = diag.onlinePrpdDefectType || asset.onlinePrpdDefectType || '';
-  const resolvedSeverity = diag.onlinePrpdSeverity || asset.onlinePrpdSeverity || '';
-  const resolvedSummary = diag.diagnosticSummary || diag.summaryAnalysis || asset.diagnosticSummary || asset.pdDiagnosticSummary || '';
+  const resolvedPhaseRange = activePoint?.onlinePrpdPhaseRange || diag.onlinePrpdPhaseRange || asset.onlinePrpdPhaseRange || '';
+  const resolvedDefectType = activePoint?.onlinePrpdDefectType || diag.onlinePrpdDefectType || asset.onlinePrpdDefectType || '';
+  const resolvedSeverity = activePoint?.onlinePrpdSeverity || diag.onlinePrpdSeverity || asset.onlinePrpdSeverity || '';
+  const resolvedSummary =
+    activePoint?.diagnosticSummary || diag.diagnosticSummary || diag.summaryAnalysis || asset.diagnosticSummary || asset.pdDiagnosticSummary || '';
+  const resolvedTimestamp = activePoint?.timestamp || diag.timestamp || asset.timestamp || 'N/A';
 
   const hasRealPrpdData = Boolean(
     resolvedPrpdImage ||
       resolvedPhase ||
-      resolvedAmplitude !== undefined ||
-      resolvedPulseRate !== undefined ||
+      resolvedChannel ||
+      (resolvedAmplitude !== undefined && resolvedAmplitude !== null) ||
+      (resolvedPulseRate !== undefined && resolvedPulseRate !== null) ||
       resolvedPhaseRange ||
       resolvedDefectType ||
       resolvedSeverity
@@ -78,11 +106,13 @@ export default function OnlinePrpdDiagnostics({
   const [showThresholdLines, setShowThresholdLines] = useState<boolean>(true);
   const [cursorPos, setCursorPos] = useState<{ xPct: number; yPct: number; phaseDeg: number; ampVal: number } | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState<boolean>(false);
+  const [prpdImgError, setPrpdImgError] = useState<boolean>(false);
 
-  // Reset preset back to database telemetry whenever selected asset changes
-  React.useEffect(() => {
+  // Reset preset back to database telemetry whenever selected asset or record changes
+  useEffect(() => {
     setSelectedPreset('asset_telemetry');
     setZoomLevel(1);
+    setPrpdImgError(false);
   }, [asset.equipmentId, resolvedPrpdImage]);
 
   // Direct read-only metrics from Google Sheet Tab 4 Columns K-Q (or optional reference benchmarks)
@@ -94,12 +124,13 @@ export default function OnlinePrpdDiagnostics({
         instrument: 'Reference Pattern: HFCT High-Frequency CT Sensor (CIGRE / IEC)',
         channel: 'Reference Channel (Phase A)',
         peakAmplitude: '812.8 mV',
+        avgAmplitude: '35.8 mV',
         pulseRate: '263.73 pps',
         defectType: 'Internal Void / Cavity & Bad Contact Discharge',
         severity: 'Critical' as const,
         phaseInception: '85° - 145° (Positive) & 265° - 325° (Negative)',
         ieeeSeverityCode: 'IEEE 400.2 - Reference Alert Example',
-        action: 'Reference pattern only. Switch back to "Asset Record (Tab 4 Cols K–Q)" to inspect the live database result for this asset.'
+        action: 'Reference pattern only. Switch back to "Asset DB Record (Cols K–Q)" to inspect the live database result for this asset.'
       };
     }
 
@@ -110,12 +141,13 @@ export default function OnlinePrpdDiagnostics({
         instrument: 'Reference Pattern: Direct MV Acquisition Circuit (CIGRE / IEC)',
         channel: 'Reference Direct Sensor CH1',
         peakAmplitude: '14.5 mV',
+        avgAmplitude: '4.8 mV',
         pulseRate: '185.20 pps',
         defectType: 'Internal Void Discharges (Dielectric Cavity)',
         severity: 'Advisory' as const,
         phaseInception: '90° - 135° (Dominant Positive Peak)',
         ieeeSeverityCode: 'IEEE 400.3 - Reference Advisory Example',
-        action: 'Reference pattern only. Switch back to "Asset Record (Tab 4 Cols K–Q)" to inspect the live database result for this asset.'
+        action: 'Reference pattern only. Switch back to "Asset DB Record (Cols K–Q)" to inspect the live database result for this asset.'
       };
     }
 
@@ -126,6 +158,7 @@ export default function OnlinePrpdDiagnostics({
         instrument: 'Google Sheet Tab 4 — PD & Diagnostic Data (Columns K–Q)',
         channel: 'Not Recorded',
         peakAmplitude: 'N/A',
+        avgAmplitude: 'N/A',
         pulseRate: 'N/A',
         defectType: 'No Online PRPD Record in DB',
         severity: 'None' as const,
@@ -140,6 +173,8 @@ export default function OnlinePrpdDiagnostics({
     const ieeeCode =
       sev === 'Critical'
         ? 'IEEE 400.2 - Critical Alert'
+        : sev === 'High'
+        ? 'IEEE 400.2 - High Risk Alert'
         : sev === 'Moderate'
         ? 'IEEE 400.2 - Moderate Warning'
         : sev === 'Advisory'
@@ -152,8 +187,9 @@ export default function OnlinePrpdDiagnostics({
       hasData: true,
       isReference: false,
       instrument: 'Google Sheet Tab 4 — Online HFCT PRPD Record (Columns K–Q)',
-      channel: resolvedPhase || 'Not Recorded',
+      channel: resolvedChannelPhase || 'Not Recorded',
       peakAmplitude: resolvedAmplitude !== undefined && resolvedAmplitude !== null ? `${resolvedAmplitude} mV / pC` : 'Not Recorded',
+      avgAmplitude: resolvedAvgAmplitude !== undefined && resolvedAvgAmplitude !== null ? `${resolvedAvgAmplitude} mV / pC` : 'Not Recorded',
       pulseRate: resolvedPulseRate !== undefined && resolvedPulseRate !== null ? `${resolvedPulseRate} pps` : 'Not Recorded',
       defectType: resolvedDefectType || 'Not Recorded',
       severity: sev,
@@ -164,8 +200,9 @@ export default function OnlinePrpdDiagnostics({
   }, [
     selectedPreset,
     hasRealPrpdData,
-    resolvedPhase,
+    resolvedChannelPhase,
     resolvedAmplitude,
+    resolvedAvgAmplitude,
     resolvedPulseRate,
     resolvedPhaseRange,
     resolvedDefectType,
@@ -173,17 +210,10 @@ export default function OnlinePrpdDiagnostics({
     resolvedSummary
   ]);
 
-  // Historical online PRPD entries if multiple exist in DB history
+  // Historical online PRPD entries across timeline
   const historicalOnlineLogs = useMemo(() => {
-    const history = asset.pdDiagnosticsHistory || [];
-    return history.filter(
-      (entry) =>
-        entry.onlinePrpdImageUrl ||
-        entry.onlinePrpdAmplitude !== undefined ||
-        entry.onlinePrpdRepetitionRate !== undefined ||
-        entry.onlinePrpdDefectType
-    );
-  }, [asset.pdDiagnosticsHistory]);
+    return onlineTimeline.filter((pt) => pt.hasOnlinePrpd);
+  }, [onlineTimeline]);
 
   // Cursor position readout over stage
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -203,64 +233,92 @@ export default function OnlinePrpdDiagnostics({
   };
 
   return (
-    <div className="space-y-6 animate-fadeIn" id="online-prpd-diagnostics-root">
+    <div className="space-y-6" id="online-prpd-diagnostics-root">
       {/* Header & Controls */}
-      <div className="bg-gradient-to-r from-purple-900 via-indigo-900 to-purple-950 text-white rounded-2xl p-6 shadow-md">
-        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-purple-800/80 pb-5">
+      <div className="bg-slate-900 text-white rounded-xl p-5 border border-slate-800 space-y-4">
+        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 border-b border-slate-800 pb-4">
           <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="bg-purple-500/30 text-purple-200 border border-purple-400/30 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full flex items-center gap-1">
-                <Radio className="w-3 h-3 text-purple-300" />
-                Page 2 : Online HFCT PRPD Pattern (DB Tab 4 Cols K–Q)
-              </span>
-              <span className="bg-amber-500/20 text-amber-300 border border-amber-400/30 text-[10px] font-bold px-2 py-0.5 rounded-full">
-                {isThreePhaseAsset ? '3-Phase Equipment' : '1-Phase Cable Asset'}
-              </span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
+              <span className="font-semibold text-purple-300">Wizard Step 4 · Online HFCT PRPD (Tab 4 Cols K–Q)</span>
+              <span aria-hidden="true">·</span>
+              <span>{isThreePhaseAsset ? '3-Phase Equipment' : '1-Phase Cable Asset'}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums text-slate-400">{resolvedTimestamp}</span>
             </div>
-            <h3 className="text-xl font-black tracking-tight">
+            <h3 className="text-lg font-bold tracking-tight text-white">
               Phase Resolved Partial Discharge (PRPD) Diagnostic Result
             </h3>
-            <p className="text-xs text-purple-200/80 max-w-2xl">
-              Read-only display of online High-Frequency Current Transformer (HFCT) PRPD pattern image (Column K) and recorded diagnostic parameters (Columns L–Q) from Google Sheet Tab 4.
+            <p className="text-xs text-slate-400 max-w-2xl">
+              Online High-Frequency Current Transformer (HFCT) PRPD capture (Column K) and sensor parameters (Columns L–Q) from Submit Log & Google Sheet Tab 4.
             </p>
           </div>
 
-          {/* Read-Only Result Badge */}
-          <div className="flex items-center gap-2 self-stretch sm:self-auto">
-            <span className="bg-white/10 text-purple-100 border border-white/20 px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onlineTimeline.length > 1 && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedLogIdx(i => Math.max(0, i - 1))}
+                  disabled={selectedLogIdx === 0}
+                  className="p-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+                  title="Previous Page 4 inspection"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <select
+                  value={selectedLogIdx}
+                  onChange={(e) => setSelectedLogIdx(Number(e.target.value))}
+                  className="bg-slate-800 border border-slate-700 text-slate-100 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                >
+                  {onlineTimeline.map((pt, idx) => (
+                    <option key={pt.id} value={idx}>
+                      #{idx + 1} · {pt.timestamp}{idx === onlineTimeline.length - 1 ? ' [Latest]' : idx === 0 ? ' [Baseline]' : ''}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setSelectedLogIdx(i => Math.min(onlineTimeline.length - 1, i + 1))}
+                  disabled={selectedLogIdx === onlineTimeline.length - 1}
+                  className="p-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+                  title="Next Page 4 inspection"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+            <div className="text-xs font-medium text-emerald-300 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 whitespace-nowrap shrink-0">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Result View Only (Submit via Submit Log Panel)</span>
-            </span>
+              <span>Read-Only Telemetry</span>
+            </div>
           </div>
         </div>
 
         {/* Source Selector (DB Record vs Reference Benchmarks) */}
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-bold text-purple-200 uppercase mr-1">View Source:</span>
-
             <button
               type="button"
               onClick={() => setSelectedPreset('asset_telemetry')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all border cursor-pointer flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors border cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 selectedPreset === 'asset_telemetry'
-                  ? 'bg-white text-purple-950 border-white shadow-sm'
-                  : 'bg-purple-800/50 text-purple-200 border-purple-700/60 hover:bg-purple-800'
+                  ? 'bg-white text-slate-900 border-white'
+                  : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
               }`}
             >
               <Activity className="w-3.5 h-3.5 text-purple-600" />
-              <span>Asset DB Record (Cols K–Q) {hasRealPrpdData ? '• Recorded' : '• Empty'}</span>
+              <span>Asset DB Record (Cols K–Q) {hasRealPrpdData ? '· Recorded' : '· Empty'}</span>
             </button>
 
-            <div className="flex items-center gap-1 bg-purple-950/60 p-0.5 rounded-xl border border-purple-800">
-              <span className="text-[10px] font-bold text-purple-300 px-2 uppercase">Reference Guide:</span>
+            <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
+              <span className="text-[11px] font-medium text-slate-400 px-2">Reference:</span>
               <button
                 type="button"
                 onClick={() => setSelectedPreset('benchmark_hfct')}
-                className={`px-2 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   selectedPreset === 'benchmark_hfct'
-                    ? 'bg-purple-500 text-white shadow-xs'
-                    : 'text-purple-300 hover:text-white'
+                    ? 'bg-purple-600 text-white'
+                    : 'text-slate-300 hover:text-white'
                 }`}
                 title="CIGRE / IEC Standard Void Discharge Reference"
               >
@@ -269,10 +327,10 @@ export default function OnlinePrpdDiagnostics({
               <button
                 type="button"
                 onClick={() => setSelectedPreset('benchmark_direct')}
-                className={`px-2 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   selectedPreset === 'benchmark_direct'
-                    ? 'bg-purple-500 text-white shadow-xs'
-                    : 'text-purple-300 hover:text-white'
+                    ? 'bg-purple-600 text-white'
+                    : 'text-slate-300 hover:text-white'
                 }`}
                 title="Direct MV Coupling Reference"
               >
@@ -411,27 +469,35 @@ export default function OnlinePrpdDiagnostics({
                 style={{ transform: `scale(${zoomLevel})` }}
               >
                 {selectedPreset === 'asset_telemetry' ? (
-                  resolvedPrpdImage ? (
+                  resolvedPrpdImage && !prpdImgError ? (
                     <div className="flex flex-col items-center justify-center p-4 w-full">
                       <img
                         src={resolvedPrpdImage}
                         alt={`Online PRPD Pattern for ${asset.equipmentId}`}
+                        referrerPolicy="no-referrer"
+                        onError={() => setPrpdImgError(true)}
                         className="max-h-[380px] w-auto object-contain rounded-md shadow-md"
                       />
                     </div>
                   ) : (
                     <div className="text-center py-16 px-6 max-w-md mx-auto space-y-4">
-                      <div className="w-14 h-14 rounded-2xl bg-purple-950/80 border border-purple-700/60 flex items-center justify-center mx-auto text-purple-400 shadow-inner">
+                      <div className="w-14 h-14 rounded-xl bg-slate-800 border border-slate-700 flex items-center justify-center mx-auto text-purple-300">
                         <Radio className="w-7 h-7" />
                       </div>
                       <div className="space-y-1.5">
                         <h4 className="text-sm font-bold text-white tracking-wide">
-                          {hasRealPrpdData
+                          {prpdImgError
+                            ? 'PRPD Image Preview Unavailable'
+                            : hasRealPrpdData
                             ? 'Telemetry Recorded (No PRPD Image Uploaded in Col K)'
                             : 'No Online PRPD Record Found in DB (Cols K–Q)'}
                         </h4>
                         <p className="text-xs text-slate-400 leading-relaxed">
-                          {hasRealPrpdData ? (
+                          {prpdImgError ? (
+                            <>
+                              Image could not be loaded directly in the browser preview. Use <strong>Open Original Image</strong> below to inspect the archived capture.
+                            </>
+                          ) : hasRealPrpdData ? (
                             <>
                               Scalar parameters for <span className="font-mono text-purple-300 font-bold">{asset.equipmentId}</span> are recorded in Columns L–Q (displayed on the right), while Column K image URL is empty.
                             </>
@@ -543,7 +609,7 @@ export default function OnlinePrpdDiagnostics({
                   style={{ left: `${cursorPos.xPct}%`, top: `${cursorPos.yPct}%` }}
                 >
                   <div className="w-4 h-4 -ml-2 -mt-2 border-2 border-amber-400 rounded-full opacity-75" />
-                  <div className="bg-slate-950/90 text-white border border-amber-400/80 rounded-md px-2.5 py-1 text-[10px] font-mono shadow-xl -mt-8 ml-3 whitespace-nowrap backdrop-blur-xs">
+                  <div className="bg-slate-950/90 text-white border border-amber-400/80 rounded-md px-2.5 py-1 text-[10px] font-mono tabular-nums shadow-xl -mt-8 ml-3 whitespace-nowrap">
                     <span className="text-amber-400 font-bold">Φ: {cursorPos.phaseDeg}°</span> | <span>Scale Pos: {cursorPos.ampVal} mV</span>
                   </div>
                 </div>
@@ -552,11 +618,11 @@ export default function OnlinePrpdDiagnostics({
 
             {/* Bottom Status Bar of Visualizer */}
             <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5">
-              <div className="flex flex-wrap items-center gap-4 text-slate-700 font-medium">
-                <span><strong>Channel (Col L):</strong> {currentMetrics.channel}</span>
-                <span><strong>Amplitude (Col M):</strong> {currentMetrics.peakAmplitude}</span>
-                <span><strong>Pulse Rate (Col N):</strong> {currentMetrics.pulseRate}</span>
-                <span className="hidden sm:inline"><strong>Phase Range (Col O):</strong> {currentMetrics.phaseInception}</span>
+              <div className="flex flex-wrap items-center gap-4 text-slate-700 font-medium tabular-nums">
+                <span><strong>Channel/Phase (Col L):</strong> {currentMetrics.channel}</span>
+                <span><strong>Amplitude (Col M):</strong> <span className="font-mono">{currentMetrics.peakAmplitude}</span></span>
+                <span><strong>Pulse Rate (Col N):</strong> <span className="font-mono">{currentMetrics.pulseRate}</span></span>
+                <span className="hidden sm:inline"><strong>Phase Range (Col O):</strong> <span className="font-mono">{currentMetrics.phaseInception}</span></span>
               </div>
 
               {resolvedPrpdImage && selectedPreset === 'asset_telemetry' && (
@@ -564,7 +630,7 @@ export default function OnlinePrpdDiagnostics({
                   href={resolvedPrpdImage}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-[11px] font-bold text-purple-700 hover:text-purple-900 flex items-center gap-1 underline"
+                  className="text-[11px] font-bold text-purple-700 hover:text-purple-900 flex items-center gap-1 underline whitespace-nowrap shrink-0"
                 >
                   <ExternalLink className="w-3 h-3" />
                   <span>Open Original Image</span>
@@ -575,44 +641,68 @@ export default function OnlinePrpdDiagnostics({
 
           {/* Historical Online PRPD Entries if multiple logs exist in DB */}
           {historicalOnlineLogs.length > 1 && selectedPreset === 'asset_telemetry' && (
-            <div className="bg-white rounded-2xl border border-gray-150 p-5 shadow-xs space-y-3">
-              <div className="flex items-center justify-between border-b border-gray-100 pb-2">
-                <h4 className="text-xs font-black text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                <h4 className="text-xs font-bold text-slate-900 flex items-center gap-2">
                   <Layers className="w-4 h-4 text-purple-700" />
-                  Recorded Online PRPD Inspection History ({historicalOnlineLogs.length} Records)
+                  <span>Recorded Online PRPD Inspection History ({historicalOnlineLogs.length} Records)</span>
                 </h4>
+                <span className="text-[11px] text-slate-500">Click any row to inspect that capture</span>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-[11px]">
-                  <thead className="bg-slate-50 text-slate-600 font-bold uppercase text-[10px] border-b border-slate-200">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600 font-semibold text-[11px] border-b border-slate-200">
                     <tr>
                       <th className="py-2 px-2.5">Timestamp</th>
-                      <th className="py-2 px-2.5">Phase (Col L)</th>
-                      <th className="py-2 px-2.5">Amplitude (Col M)</th>
-                      <th className="py-2 px-2.5">Pulse Rate (Col N)</th>
+                      <th className="py-2 px-2.5">Channel / Phase</th>
+                      <th className="py-2 px-2.5 text-right">Amplitude (Col M)</th>
+                      <th className="py-2 px-2.5 text-right">Pulse Rate (Col N)</th>
                       <th className="py-2 px-2.5">Defect (Col P)</th>
                       <th className="py-2 px-2.5">Severity (Col Q)</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {historicalOnlineLogs.map((entry, i) => (
-                      <tr key={i} className="hover:bg-purple-50/30">
-                        <td className="py-2 px-2.5 font-mono text-gray-700">{entry.timestamp || `Entry #${i + 1}`}</td>
-                        <td className="py-2 px-2.5 font-medium text-gray-800">{entry.onlinePrpdPhase || 'N/A'}</td>
-                        <td className="py-2 px-2.5 font-bold text-purple-900">
-                          {entry.onlinePrpdAmplitude !== undefined ? `${entry.onlinePrpdAmplitude} mV / pC` : 'N/A'}
-                        </td>
-                        <td className="py-2 px-2.5 font-mono text-gray-700">
-                          {entry.onlinePrpdRepetitionRate !== undefined ? `${entry.onlinePrpdRepetitionRate} pps` : 'N/A'}
-                        </td>
-                        <td className="py-2 px-2.5 text-gray-800">{entry.onlinePrpdDefectType || 'N/A'}</td>
-                        <td className="py-2 px-2.5">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-purple-100 text-purple-800">
+                  <tbody className="divide-y divide-slate-100">
+                    {historicalOnlineLogs.map((entry, i) => {
+                      const isRowActive = activePoint?.id === entry.id;
+                      const entryIdx = onlineTimeline.findIndex((p) => p.id === entry.id);
+                      const sevTextColor =
+                        entry.onlinePrpdSeverity === 'Critical'
+                          ? 'text-red-700'
+                          : entry.onlinePrpdSeverity === 'High' || entry.onlinePrpdSeverity === 'Warning'
+                          ? 'text-orange-700'
+                          : entry.onlinePrpdSeverity === 'Moderate' || entry.onlinePrpdSeverity === 'Advisory'
+                          ? 'text-amber-700'
+                          : 'text-emerald-700';
+
+                      return (
+                        <tr
+                          key={entry.id}
+                          onClick={() => {
+                            if (entryIdx !== -1) setSelectedLogIdx(entryIdx);
+                          }}
+                          className={`cursor-pointer transition-colors ${
+                            isRowActive ? 'bg-purple-50/70 font-semibold' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <td className="py-2 px-2.5 font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                            {entry.timestamp || `Entry #${i + 1}`}
+                          </td>
+                          <td className="py-2 px-2.5 text-slate-700">
+                            {[entry.onlinePrpdChannel, entry.onlinePrpdPhase].filter(Boolean).join(' · ') || 'N/A'}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono tabular-nums text-slate-900">
+                            {entry.onlinePrpdPeakAmplitude !== null ? `${entry.onlinePrpdPeakAmplitude} mV/pC` : 'N/A'}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono tabular-nums text-slate-700">
+                            {entry.onlinePrpdPulseRate !== null ? `${entry.onlinePrpdPulseRate} pps` : 'N/A'}
+                          </td>
+                          <td className="py-2 px-2.5 text-slate-800">{entry.onlinePrpdDefectType || 'N/A'}</td>
+                          <td className={`py-2 px-2.5 font-semibold ${sevTextColor}`}>
                             {entry.onlinePrpdSeverity || 'N/A'}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -622,114 +712,117 @@ export default function OnlinePrpdDiagnostics({
 
         {/* Right: Database Columns K-Q Readout Panel (4 Cols) */}
         <div className="xl:col-span-4 space-y-4">
-          <div className="bg-white rounded-2xl border border-gray-150 p-5 shadow-xs space-y-4">
-            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-purple-700" />
-                <h4 className="text-xs font-black text-gray-900 uppercase tracking-wider">
-                  PRPD Parameters (Cols K–Q)
-                </h4>
-              </div>
+          <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                PRPD Parameters (Cols K–Q)
+              </h4>
               <span
-                className={`text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase ${
+                className={`text-xs font-bold ${
                   currentMetrics.severity === 'Critical'
-                    ? 'bg-red-100 text-red-800 border border-red-200'
-                    : currentMetrics.severity === 'Moderate'
-                    ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                    : currentMetrics.severity === 'Advisory'
-                    ? 'bg-blue-100 text-blue-800 border border-blue-200'
+                    ? 'text-red-700'
+                    : currentMetrics.severity === 'High'
+                    ? 'text-orange-700'
+                    : currentMetrics.severity === 'Moderate' || currentMetrics.severity === 'Advisory'
+                    ? 'text-amber-700'
                     : currentMetrics.severity === 'Normal'
-                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                    : 'bg-slate-100 text-slate-700 border border-slate-200'
+                    ? 'text-emerald-700'
+                    : 'text-slate-500'
                 }`}
               >
                 {currentMetrics.severity === 'None' || currentMetrics.severity === 'Not Evaluated'
                   ? 'Not Evaluated'
-                  : `${currentMetrics.severity}`}
+                  : currentMetrics.severity}
               </span>
             </div>
 
             {/* Col P: Primary Classified Defect */}
-            <div className="bg-purple-50/60 border border-purple-100 rounded-xl p-4 space-y-1.5">
-              <span className="text-[10px] font-bold text-purple-700 uppercase tracking-wider block">
-                Col P — Online PD Defect Classification
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-1">
+              <span className="text-[11px] font-medium text-slate-500 block">
+                Col P · Online PD Defect Classification
               </span>
-              <h5 className="text-sm font-black text-purple-950">
+              <h5 className="text-sm font-bold text-slate-900">
                 {currentMetrics.defectType}
               </h5>
-              <div className="flex items-center justify-between text-[11px] text-purple-800 pt-1">
+              <div className="flex items-center justify-between text-[11px] text-slate-600 pt-1">
                 <span>Recorded Timestamp:</span>
-                <span className="font-mono font-bold">{diag.timestamp || asset.timestamp || 'N/A'}</span>
+                <span className="font-mono tabular-nums font-semibold text-slate-800">{resolvedTimestamp}</span>
               </div>
             </div>
 
             {/* Columns K-Q Telemetry Breakdown */}
-            <div className="space-y-2.5 text-xs">
-              <div className="flex justify-between py-1.5 border-b border-gray-100">
-                <span className="text-gray-500 font-medium">Col L • Sensor Phase:</span>
-                <span className="font-bold text-gray-900">{currentMetrics.channel}</span>
+            <div className="divide-y divide-slate-100 text-xs">
+              <div className="flex justify-between py-2 gap-2">
+                <span className="text-slate-500">Col L · Channel / Phase</span>
+                <span className="font-semibold text-slate-900 text-right">{currentMetrics.channel}</span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-gray-100">
-                <span className="text-gray-500 font-medium">Col M • PD Amplitude:</span>
-                <span className={`font-bold ${currentMetrics.peakAmplitude !== 'N/A' && currentMetrics.peakAmplitude !== 'Not Recorded' ? 'text-purple-700' : 'text-gray-400'}`}>
+              <div className="flex justify-between py-2 gap-2">
+                <span className="text-slate-500">Col M · Peak Amplitude</span>
+                <span className={`font-mono tabular-nums font-semibold ${currentMetrics.peakAmplitude !== 'N/A' && currentMetrics.peakAmplitude !== 'Not Recorded' ? 'text-purple-700' : 'text-slate-400'}`}>
                   {currentMetrics.peakAmplitude}
                 </span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-gray-100">
-                <span className="text-gray-500 font-medium">Col N • Pulse Repetition Rate:</span>
-                <span className="font-bold text-gray-900">{currentMetrics.pulseRate}</span>
+              {currentMetrics.avgAmplitude !== 'Not Recorded' && currentMetrics.avgAmplitude !== 'N/A' && (
+                <div className="flex justify-between py-2 gap-2">
+                  <span className="text-slate-500">Step 4 · Average Amplitude</span>
+                  <span className="font-mono tabular-nums font-semibold text-slate-900">{currentMetrics.avgAmplitude}</span>
+                </div>
+              )}
+              <div className="flex justify-between py-2 gap-2">
+                <span className="text-slate-500">Col N · Pulse Repetition Rate</span>
+                <span className="font-mono tabular-nums font-semibold text-slate-900">{currentMetrics.pulseRate}</span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-gray-100 gap-2">
-                <span className="text-gray-500 font-medium shrink-0">Col O • Phase Range:</span>
-                <span className="font-bold text-gray-900 text-right">{currentMetrics.phaseInception}</span>
+              <div className="flex justify-between py-2 gap-2">
+                <span className="text-slate-500 shrink-0">Col O · Phase Range</span>
+                <span className="font-mono tabular-nums font-semibold text-slate-900 text-right">{currentMetrics.phaseInception}</span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-gray-100">
-                <span className="text-gray-500 font-medium">Col Q • PD Severity:</span>
-                <span className="font-bold text-gray-900">{currentMetrics.ieeeSeverityCode}</span>
+              <div className="flex justify-between py-2 gap-2">
+                <span className="text-slate-500">Col Q · PD Severity</span>
+                <span className="font-semibold text-slate-900 text-right">{currentMetrics.ieeeSeverityCode}</span>
               </div>
-              <div className="flex justify-between py-1.5 border-b border-gray-100">
-                <span className="text-gray-500 font-medium">Col K • Pattern Image Status:</span>
-                <span className={`font-bold ${resolvedPrpdImage ? 'text-emerald-700' : 'text-gray-400'}`}>
+              <div className="flex justify-between py-2 gap-2">
+                <span className="text-slate-500">Col K · Pattern Image</span>
+                <span className={`font-semibold ${resolvedPrpdImage ? 'text-emerald-700' : 'text-slate-400'}`}>
                   {resolvedPrpdImage ? 'Archived & Linked' : 'Not Uploaded'}
                 </span>
               </div>
             </div>
 
             {/* Recorded Engineering Note */}
-            <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 space-y-1.5 text-xs">
-              <div className="flex items-center gap-1 text-amber-900 font-bold uppercase">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
-                <span>Diagnostic Assessment Note</span>
+            <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3.5 space-y-1 text-xs">
+              <div className="flex items-center gap-1.5 text-amber-900 font-semibold">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <span>Executive Diagnostic Summary</span>
               </div>
-              <p className="text-amber-950 leading-relaxed font-medium">
+              <p className="text-amber-950 leading-relaxed text-[11px]">
                 {currentMetrics.action}
               </p>
             </div>
           </div>
 
           {/* Standard Reference Guide */}
-          <div className="bg-white rounded-2xl border border-gray-150 p-5 shadow-xs space-y-3">
-            <h4 className="text-xs font-black text-gray-900 uppercase tracking-wider flex items-center gap-1.5">
+          <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
+            <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
               <Info className="w-4 h-4 text-purple-700" />
-              Pattern Recognition Guide (CIGRE / IEC 60270)
+              <span>Pattern Recognition Guide (CIGRE / IEC 60270)</span>
             </h4>
 
-            <div className="space-y-2 text-[11px]">
-              <div className="p-2.5 rounded-lg bg-gray-50 border border-gray-150 space-y-0.5">
-                <span className="font-bold text-gray-900 block">1. Internal Void (Cavity)</span>
-                <p className="text-gray-600 text-[10px]">
+            <div className="divide-y divide-slate-100 text-[11px]">
+              <div className="py-2 space-y-0.5">
+                <span className="font-semibold text-slate-900 block">1. Internal Void (Cavity)</span>
+                <p className="text-slate-600">
                   Symmetric discharge clouds located near voltage zero-crossings (45°–90° and 225°–270°).
                 </p>
               </div>
-              <div className="p-2.5 rounded-lg bg-gray-50 border border-gray-150 space-y-0.5">
-                <span className="font-bold text-gray-900 block">2. Surface Tracking / Discharge</span>
-                <p className="text-gray-600 text-[10px]">
+              <div className="py-2 space-y-0.5">
+                <span className="font-semibold text-slate-900 block">2. Surface Tracking / Discharge</span>
+                <p className="text-slate-600">
                   Asymmetric clusters with high charge peaks near voltage crests (90° or 270°).
                 </p>
               </div>
-              <div className="p-2.5 rounded-lg bg-gray-50 border border-gray-150 space-y-0.5">
-                <span className="font-bold text-gray-900 block">3. Bad Contact / Floating Potential</span>
-                <p className="text-gray-600 text-[10px]">
+              <div className="pt-2 space-y-0.5">
+                <span className="font-semibold text-slate-900 block">3. Bad Contact / Floating Potential</span>
+                <p className="text-slate-600">
                   Tight horizontal band of identical amplitude pulses spanning both cycles.
                 </p>
               </div>
@@ -738,35 +831,18 @@ export default function OnlinePrpdDiagnostics({
         </div>
       </div>
 
-      {/* Bottom Status Bar */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-purple-100 bg-purple-50/40 -mx-6 -mb-6 p-4 rounded-b-2xl mt-6">
-        <div className="flex items-center gap-2 text-xs text-purple-900">
-          <Activity className="w-4 h-4 text-purple-700" />
-          <span className="font-semibold">
-            Google Sheet Tab 4 Telemetry (Cols K–Q): <strong className="font-mono">{asset.equipmentId}</strong>
-          </span>
-          <span className="text-purple-600/80 text-[11px] hidden sm:inline">
-            ({hasRealPrpdData ? 'Result Recorded in DB Cols K–Q' : 'No Result Recorded in DB Cols K–Q'})
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2 text-[11px] font-bold text-purple-800 bg-white border border-purple-200 px-3 py-1.5 rounded-xl">
-          <span>Read-Only Diagnostic Result View (Submit via Submit Log Panel)</span>
-        </div>
-      </div>
-
       {/* Lightbox Modal for Recorded DB Pattern */}
       {lightboxOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl p-6 max-w-4xl w-full max-h-[90vh] overflow-y-auto space-y-4 shadow-2xl">
-            <div className="flex justify-between items-center border-b border-gray-100 pb-3">
-              <h3 className="text-md font-black text-gray-900 uppercase">
-                High-Resolution PRPD Inspection — {asset.equipmentId}
+          <div className="bg-white rounded-2xl p-6 max-w-4xl w-full max-h-[90vh] overflow-y-auto space-y-4 border border-slate-200">
+            <div className="flex justify-between items-center border-b border-slate-100 pb-3">
+              <h3 className="text-sm font-bold text-slate-900">
+                High-Resolution PRPD Inspection — {asset.equipmentId} ({resolvedTimestamp})
               </h3>
               <button
                 type="button"
                 onClick={() => setLightboxOpen(false)}
-                className="text-gray-400 hover:text-gray-700 p-1 cursor-pointer font-bold"
+                className="text-slate-400 hover:text-slate-700 p-1 cursor-pointer font-bold"
               >
                 ✕
               </button>
@@ -774,15 +850,16 @@ export default function OnlinePrpdDiagnostics({
 
             <div className="bg-slate-900 rounded-xl p-4 flex flex-col items-center justify-center gap-4">
               {selectedPreset === 'asset_telemetry' ? (
-                resolvedPrpdImage ? (
+                resolvedPrpdImage && !prpdImgError ? (
                   <img
                     src={resolvedPrpdImage}
                     alt={`Full Resolution PRPD Pattern - ${asset.equipmentId}`}
-                    className="max-h-[60vh] w-auto object-contain rounded-lg shadow-lg"
+                    referrerPolicy="no-referrer"
+                    className="max-h-[60vh] w-auto object-contain rounded-lg"
                   />
                 ) : (
                   <p className="text-xs text-slate-300 py-8 font-mono">
-                    No PRPD pattern image recorded in Tab 4 Column K for {asset.equipmentId}.
+                    No PRPD pattern image available in browser preview for {asset.equipmentId}.
                   </p>
                 )
               ) : (
@@ -791,8 +868,8 @@ export default function OnlinePrpdDiagnostics({
                 </p>
               )}
 
-              <div className="w-full bg-white p-4 rounded-xl text-xs text-gray-700 grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div><strong>Channel (Col L):</strong> {currentMetrics.channel}</div>
+              <div className="w-full bg-white p-4 rounded-xl text-xs text-slate-700 grid grid-cols-1 sm:grid-cols-2 gap-2 tabular-nums">
+                <div><strong>Channel/Phase (Col L):</strong> {currentMetrics.channel}</div>
                 <div><strong>Peak Amplitude (Col M):</strong> {currentMetrics.peakAmplitude}</div>
                 <div><strong>Pulse Repetition Rate (Col N):</strong> {currentMetrics.pulseRate}</div>
                 <div><strong>Phase Inception Window (Col O):</strong> {currentMetrics.phaseInception}</div>

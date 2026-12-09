@@ -2943,7 +2943,7 @@ export default function AdminRegistrationSuite({
             timestamp,
             registeredBy,
             rec.equipmentId,
-            0, 0, 30, 0, 'None', 0, 100, 'No Action Required', 0
+            0, 0, 30, 0, 'None', 0, 100, 'No Action Required'
           ];
           engineeringRowsBatch.push(engRow);
 
@@ -3875,10 +3875,9 @@ export default function AdminRegistrationSuite({
               editingAsset.pdResult || 'None',
               editingAsset.onlinePdAmplitude || 0,
               editingAsset.insulationResistance || 0,
-              editingAsset.tanDelta || 'No Action Required',
-              editingAsset.tanDeltaAmplitude || 0
+              editingAsset.tanDelta || 'No Action Required'
             ];
-            await updateSheetRow(activeToken, targetSheetId, 'Engineering Information', mappings.engRowIndex, engineeringRow, 'A:M');
+            await updateSheetRow(activeToken, targetSheetId, 'Engineering Information', mappings.engRowIndex, engineeringRow, 'A:L');
           }
 
           // Update visual row if present

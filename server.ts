@@ -2010,6 +2010,177 @@ app.post('/api/sheets/batch-update', async (req, res) => {
   }
 });
 
+// Remove Column M ("Tan delta amplitude") from Tab 2 ("Engineering Information") across all 12 regional Google Sheets
+app.post('/api/sheets/remove-engineering-col-m', async (req, res) => {
+  const authCheck = await verifyAuthorizedUploader(req, true);
+  if (!authCheck.authorized) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  try {
+    const { spreadsheetIds: bodyIds, token: clientToken } = req.body || {};
+    const idSet = new Set<string>();
+    if (Array.isArray(bodyIds)) {
+      bodyIds.forEach((raw: any) => {
+        const clean = normalizeSpreadsheetId(raw);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const centralConfig = await fetchFirestoreDocument('admin_central_db', 'config');
+    if (centralConfig?.spreadsheetsByArea && typeof centralConfig.spreadsheetsByArea === 'object') {
+      Object.values(centralConfig.spreadsheetsByArea).forEach((id: any) => {
+        const clean = normalizeSpreadsheetId(id);
+        if (clean) idSet.add(clean);
+      });
+    }
+    if (Array.isArray(centralConfig?.spreadsheetIds)) {
+      centralConfig.spreadsheetIds.forEach((id: any) => {
+        const clean = normalizeSpreadsheetId(id);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const allAreas = ['N1', 'N2', 'N3', 'C1', 'C2', 'C3', 'S1', 'S2', 'S3', 'NE1', 'NE2', 'NE3'];
+    await Promise.all(
+      allAreas.map(async (area) => {
+        const secDoc = await fetchFirestoreDocument('sector_spreadsheets', area);
+        const clean = normalizeSpreadsheetId(secDoc?.spreadsheetId);
+        if (clean) idSet.add(clean);
+      })
+    );
+
+    const targetIds = Array.from(idSet);
+    if (targetIds.length === 0) {
+      res.status(400).json({ success: false, error: 'No regional spreadsheet IDs found to update.' });
+      return;
+    }
+
+    const results: {
+      spreadsheetId: string;
+      title: string;
+      status: 'removed' | 'already_clean' | 'error';
+      removedColumnIndex?: number;
+      message?: string;
+    }[] = [];
+
+    for (const spId of targetIds) {
+      let spTitle = spId;
+      let sheetResult: {
+        status: 'removed' | 'already_clean' | 'error';
+        removedColumnIndex?: number;
+        message?: string;
+      } = { status: 'error', message: 'Unknown error' };
+
+      const writeOutcome = await executeSheetsWriteWithFallback(
+        clientToken,
+        `remove Column M from ${spId}`,
+        async (effectiveToken) => {
+          const metaRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}?fields=properties.title,sheets.properties`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          const metaData = await metaRes.json().catch(() => ({}));
+          if (!metaRes.ok) {
+            return { googleRes: metaRes, data: metaData };
+          }
+
+          spTitle = metaData?.properties?.title || spId;
+          const sheets = metaData?.sheets || [];
+          const engSheet = sheets.find((s: any) => {
+            const t = String(s?.properties?.title || '').toLowerCase().trim();
+            return t.includes('engineering') || t === 'sheet2';
+          });
+
+          if (!engSheet?.properties) {
+            sheetResult = { status: 'error', message: 'Engineering Information tab not found' };
+            return { googleRes: metaRes, data: { skipped: true } };
+          }
+
+          const engTitle = engSheet.properties.title;
+          const engSheetId = engSheet.properties.sheetId;
+          const hdrRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${engTitle}'!A1:AZ1`)}`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          const hdrData = await hdrRes.json().catch(() => ({}));
+          if (!hdrRes.ok) {
+            return { googleRes: hdrRes, data: hdrData };
+          }
+
+          const headers: string[] = hdrData?.values?.[0] || [];
+          const colIdx = headers.findIndex(
+            (h) => String(h || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '') === 'tandeltaamplitude'
+          );
+
+          if (colIdx === -1) {
+            sheetResult = { status: 'already_clean', message: 'Column "Tan delta amplitude" already absent' };
+            return { googleRes: hdrRes, data: { alreadyClean: true } };
+          }
+
+          const delRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${effectiveToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                requests: [
+                  {
+                    deleteDimension: {
+                      range: {
+                        sheetId: engSheetId,
+                        dimension: 'COLUMNS',
+                        startIndex: colIdx,
+                        endIndex: colIdx + 1
+                      }
+                    }
+                  }
+                ]
+              })
+            }
+          );
+          const delData = await delRes.json().catch(() => ({}));
+          if (delRes.ok) {
+            sheetResult = { status: 'removed', removedColumnIndex: colIdx };
+          }
+          return { googleRes: delRes, data: delData };
+        }
+      );
+
+      if (!writeOutcome.ok) {
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          status: 'error',
+          message: writeOutcome.errorMessage || `HTTP ${writeOutcome.status}`
+        });
+      } else {
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          ...sheetResult
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      totalChecked: results.length,
+      removedCount: results.filter((r) => r.status === 'removed').length,
+      alreadyCleanCount: results.filter((r) => r.status === 'already_clean').length,
+      failedCount: results.filter((r) => r.status === 'error').length,
+      results
+    });
+  } catch (err: any) {
+    console.error('[Remove Col M Exception]:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to remove Column M across sheets' });
+  }
+});
+
 // Google Sheets Data Proxy endpoint (for credential login & unauthenticated fetch)
 app.get('/api/sheets/data', async (req, res) => {
   const spreadsheetId = normalizeSpreadsheetId(req.query.spreadsheetId as string);

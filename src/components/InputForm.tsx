@@ -174,7 +174,6 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
   const [onlinePdAmplitude, setOnlinePdAmplitude] = useState<string>('');
   const [insulationRes, setInsulationRes] = useState<string>('');
   const [tanDelta, setTanDelta] = useState<TanDeltaResult>('No Action Required');
-  const [tanDeltaAmplitude, setTanDeltaAmplitude] = useState<string>('');
 
   // Page 3: Visual & Thermogram Images
   const [visualFile, setVisualFile] = useState<File | null>(null);
@@ -562,7 +561,6 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
       setTdIeee4002Criteria('No Action Required');
       setTanDelta('No Action Required');
     }
-    setTanDeltaAmplitude(String((meanU0 / 1000).toFixed(5)));
   }, [tdStage2Mean, tdStage2Sdtd, tdDeltaTipUp, tdAutoEvaluate]);
 
   // Auto-plot Trend of TD Value across 3 stages of test voltage
@@ -1077,14 +1075,13 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
         finalEquipmentId, (qrDocument || '').trim()
       ];
 
-      // Tab 2: Engineering Information
+      // Tab 2: Engineering Information (Columns A to L)
       const engineeringRow = [
         rowNum, timestamp, user.name, finalEquipmentId, 
         parseFloat(loadCurrent) || 120, parseFloat(sheathCurrent) || 8, parseFloat(surfaceTemp) || 35, 
         parseFloat(discharge) || 5, pdResult,
         parseFloat(onlinePdAmplitude) || (parseFloat(prpdPeakCharge) || 0),
-        parseFloat(insulationRes) || 15.0, tanDelta,
-        parseFloat(tanDeltaAmplitude) || 0
+        parseFloat(insulationRes) || 15.0, tanDelta
       ];
 
       // Tab 3: Visual & Thermal Images
@@ -1230,7 +1227,7 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
         surfaceTemperature: parseFloat(surfaceTemp) || 35, externalDischarge: parseFloat(discharge) || 5,
         pdResult, onlinePdAmplitude: parseFloat(onlinePdAmplitude) || (parseFloat(prpdPeakCharge) || 0),
         insulationResistance: parseFloat(insulationRes) || 15.0,
-        tanDelta, tanDeltaAmplitude: parseFloat(tanDeltaAmplitude) || 0,
+        tanDelta,
         visualPictureUrl: visualUrl || visualPreview, thermalImageUrl: thermalUrl || thermalPreview,
         onlinePrpdImageUrl: prpdUrl || onlinePrpdPreview || '',
         onlinePrpdPhase: prpdPhase,
@@ -2430,19 +2427,6 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
                     <option value="Further Study Advised">Further Study Advised</option>
                     <option value="Action Required">Action Required (Unstable)</option>
                   </select>
-                </div>
-
-                <div className="flex flex-col gap-1.5 col-span-2">
-                  <label className="text-[10px] font-bold text-gray-400 uppercase">Tan delta amplitude</label>
-                  <input
-                    type="number"
-                    step="any"
-                    required
-                    placeholder="e.g. 0.0025"
-                    value={tanDeltaAmplitude}
-                    onChange={e => setTanDeltaAmplitude(e.target.value)}
-                    className="bg-gray-50 border border-gray-200 rounded-lg py-2 px-3 text-xs font-medium text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
-                  />
                 </div>
               </div>
 

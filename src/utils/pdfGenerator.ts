@@ -334,7 +334,6 @@ export function exportAssetToPDF(asset: CableAsset) {
             <div class="row"><span class="label">Online PD Amplitude</span><span class="value">${asset.onlinePdAmplitude !== undefined ? asset.onlinePdAmplitude + ' pC' : 'No Log'}</span></div>
             <div class="row"><span class="label">Insulation Resistance</span><span class="value">${asset.insulationResistance ?? 'No Log'} GOhm</span></div>
             <div class="row"><span class="label">Tan Delta Analysis</span><span class="value">${asset.tanDelta ?? 'No Log'}</span></div>
-            <div class="row"><span class="label">Tan Delta Amplitude</span><span class="value">${asset.tanDeltaAmplitude !== undefined ? asset.tanDeltaAmplitude : 'No Log'}</span></div>
           </div>
         </div>
 
