@@ -17,12 +17,20 @@ export function getBangkokTimestamp(dateInput?: Date | string | number): string 
     } else if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
       // Already formatted as "YYYY-MM-DD HH:mm:ss"
       return trimmed;
-    } else if (trimmed.includes('T') || trimmed.endsWith('Z') || trimmed.includes('+')) {
-      // Parse ISO or UTC formatted string
-      d = new Date(trimmed);
     } else {
-      // Parse standard date string
-      d = new Date(trimmed.replace(/-/g, '/'));
+      const ymdNoTz = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+      const dmyNoTz = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+      if (ymdNoTz) {
+        const [, y, m, day, hh = '00', mm = '00', ss = '00'] = ymdNoTz;
+        d = new Date(`${y}-${m.padStart(2, '0')}-${day.padStart(2, '0')}T${hh.padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}+07:00`);
+      } else if (dmyNoTz) {
+        const [, day, m, y, hh = '00', mm = '00', ss = '00'] = dmyNoTz;
+        d = new Date(`${y}-${m.padStart(2, '0')}-${day.padStart(2, '0')}T${hh.padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}+07:00`);
+      } else if (trimmed.includes('T') || trimmed.endsWith('Z') || trimmed.includes('+')) {
+        d = new Date(trimmed);
+      } else {
+        d = new Date(trimmed.replace(/-/g, '/'));
+      }
     }
   } else if (typeof dateInput === 'number') {
     d = new Date(dateInput);
@@ -58,6 +66,17 @@ export function getBangkokTimestamp(dateInput?: Date | string | number): string 
   const second = getPart('second');
 
   return `${year}-${month}-${day} ${hour}:${minute}:${second}`;
+}
+
+/**
+ * Returns minute-resolution Bangkok timestamp ("YYYY-MM-DD HH:mm") so timestamps
+ * formatted by Google Sheets USER_ENTERED (e.g. "2026-12-11 9:40") still match "2026-12-11 09:40:25".
+ */
+export function getTimestampMinuteKey(timestampStr?: string | number | Date): string {
+  if (timestampStr === null || timestampStr === undefined || timestampStr === '') return '';
+  const normalized = getBangkokTimestamp(timestampStr);
+  const m = normalized.match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2})/);
+  return m ? m[1] : normalized;
 }
 
 /**

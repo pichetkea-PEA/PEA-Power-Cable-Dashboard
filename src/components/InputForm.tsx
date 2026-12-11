@@ -50,7 +50,7 @@ import {
   appendGeneralRow, 
   appendEngineeringRow, 
   appendVisualRow,
-  appendPdDiagnosticRow,
+  upsertPdDiagnosticRow,
   fetchSheetsData,
   fetchLastSheetNumber,
   getMasterSpreadsheetsMap,
@@ -1205,11 +1205,11 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
         onlinePrpdImageUrl: prpdUrl,
         onlinePrpdChannel: prpdChannel,
         onlinePrpdPhase: prpdPhase,
-        onlinePrpdPeakCharge: parseFloat(prpdPeakCharge) || 0,
-        onlinePrpdAmplitude: parseFloat(prpdPeakCharge) || 0,
-        onlinePrpdAvgAmplitude: parseFloat(prpdAvgAmplitude) || 35.8,
-        onlinePrpdPulseRate: parseFloat(prpdPulseRate) || 0,
-        onlinePrpdRepetitionRate: parseFloat(prpdPulseRate) || 0,
+        onlinePrpdPeakCharge: !isNaN(parseFloat(prpdPeakCharge)) ? parseFloat(prpdPeakCharge) : 0,
+        onlinePrpdAmplitude: !isNaN(parseFloat(prpdPeakCharge)) ? parseFloat(prpdPeakCharge) : 0,
+        onlinePrpdAvgAmplitude: !isNaN(parseFloat(prpdAvgAmplitude)) ? parseFloat(prpdAvgAmplitude) : 35.8,
+        onlinePrpdPulseRate: !isNaN(parseFloat(prpdPulseRate)) ? parseFloat(prpdPulseRate) : 0,
+        onlinePrpdRepetitionRate: !isNaN(parseFloat(prpdPulseRate)) ? parseFloat(prpdPulseRate) : 0,
         onlinePrpdPhaseRange: prpdPhaseRange || analyzedPrpd?.phaseRange || '85°-145° & 265°-325°',
         onlinePrpdDefectType: prpdDefectType,
         onlinePrpdSeverity: prpdSeverity || analyzedPrpd?.severity || 'Critical',
@@ -1270,9 +1270,11 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
         tanDelta,
         visualPictureUrl: visualUrl || visualPreview, thermalImageUrl: thermalUrl || thermalPreview,
         onlinePrpdImageUrl: prpdUrl || onlinePrpdPreview || '',
+        onlinePrpdChannel: prpdChannel,
         onlinePrpdPhase: prpdPhase,
-        onlinePrpdAmplitude: parseFloat(prpdPeakCharge) || 0,
-        onlinePrpdRepetitionRate: parseFloat(prpdPulseRate) || 0,
+        onlinePrpdAmplitude: !isNaN(parseFloat(prpdPeakCharge)) ? parseFloat(prpdPeakCharge) : 0,
+        onlinePrpdAvgAmplitude: !isNaN(parseFloat(prpdAvgAmplitude)) ? parseFloat(prpdAvgAmplitude) : 35.8,
+        onlinePrpdRepetitionRate: !isNaN(parseFloat(prpdPulseRate)) ? parseFloat(prpdPulseRate) : 0,
         onlinePrpdPhaseRange: prpdPhaseRange,
         onlinePrpdDefectType: prpdDefectType,
         onlinePrpdSeverity: prpdSeverity,
@@ -1319,8 +1321,8 @@ export default function InputForm({ user, spreadsheetId, googleToken, folderId, 
         setProgressModal(prev => ({ ...prev, percent: 78, stepMessage: 'Writing Visual & Thermal image references...' }));
         await appendVisualRow(activeToken, currentSpreadsheetId, visualRow);
 
-        setProgressModal(prev => ({ ...prev, percent: 88, stepMessage: 'Writing Online & Offline Measurement Data (Tab 4 Columns A–AQ)...' }));
-        await appendPdDiagnosticRow(activeToken, currentSpreadsheetId, pdDiagInfo);
+        setProgressModal(prev => ({ ...prev, percent: 88, stepMessage: 'Writing Online & Offline Measurement Data (Tab 4 Columns A–AS)...' }));
+        await upsertPdDiagnosticRow(activeToken, currentSpreadsheetId, pdDiagInfo);
       }
 
       setProgressModal(prev => ({ ...prev, percent: 95, stepMessage: 'Synchronizing central database cache & local storage...' }));

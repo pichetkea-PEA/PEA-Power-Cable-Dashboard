@@ -740,7 +740,7 @@ export default function OfflinePdDiagnostics({ asset, history = [] }: OfflinePdD
         </div>
 
         {/* Graphical Cable Topology Track with Overlaid PD Defect Pinpoints */}
-        <div className="bg-slate-900 rounded-xl p-5 text-white space-y-4">
+        <div className="bg-slate-900 rounded-xl p-5 text-white space-y-4 overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-bold text-slate-300">
             <span>NEAR END (0 m)</span>
             <div className="flex flex-wrap items-center gap-3">
@@ -752,61 +752,125 @@ export default function OfflinePdDiagnostics({ asset, history = [] }: OfflinePdD
             <span>FAR END ({record.cableLengthM} m)</span>
           </div>
 
-          <div className="relative pt-8 pb-9 px-3">
-            {/* Base Cable Axis */}
-            <div className="w-full h-3 bg-gradient-to-r from-indigo-600 via-purple-500 to-indigo-600 rounded-full shadow-inner" />
+          {(() => {
+            const totalLen = Math.max(1, record.cableLengthM);
+            const pointNodes = record.topology.filter((n) => n.type !== 'cable' && (n.type as string) !== 'cable_segment');
+            const cableSegments = record.topology.filter((n) => n.type === 'cable' || (n.type as string) === 'cable_segment');
+            const sortedPointNodes = [...pointNodes].sort((a, b) => Number(a.startM ?? 0) - Number(b.startM ?? 0));
 
-            {/* Topology Nodes along Cable */}
-            {record.topology.map((node, i) => {
-              const pct = Math.min(100, Math.max(0, (Number(node.startM ?? 0) / Math.max(1, record.cableLengthM)) * 100));
-              const isJoint = node.type === 'joint';
-              const isTerm = node.type.includes('termination');
-              return (
-                <div
-                  key={node.id || i}
-                  style={{ left: `${pct}%` }}
-                  className="absolute top-[30px] -translate-x-1/2 flex flex-col items-center z-10"
-                >
-                  <div
-                    className={`w-4 h-4 rounded-full border-2 border-white shadow ${
-                      isJoint ? 'bg-amber-400' : isTerm ? 'bg-emerald-400' : 'bg-indigo-400'
-                    }`}
-                    title={`${node.label} (${node.startM} m)`}
-                  />
-                  <span className="text-[9px] font-bold text-slate-200 mt-1.5 whitespace-nowrap bg-slate-950/80 px-1.5 py-0.5 rounded">
-                    {node.label} ({node.startM}m)
-                  </span>
+            // Stagger point node label rows when adjacent nodes sit within 16% of the cable span
+            let prevPct = -100;
+            let rowToggle = 0;
+            const nodeLaneByIdx = sortedPointNodes.map((n) => {
+              const pct = Math.min(100, Math.max(0, (Number(n.startM ?? 0) / totalLen) * 100));
+              if (pct - prevPct < 16) {
+                rowToggle = rowToggle === 0 ? 1 : 0;
+              } else {
+                rowToggle = 0;
+              }
+              prevPct = pct;
+              return rowToggle;
+            });
+            const hasStaggeredLabels = nodeLaneByIdx.some((lane) => lane === 1);
+
+            return (
+              <>
+                <div className={`relative pt-10 ${hasStaggeredLabels ? 'pb-14' : 'pb-10'} mx-2`}>
+                  {/* Base Cable Axis (0% to 100% coordinate reference) */}
+                  <div className="relative w-full h-3 bg-gradient-to-r from-indigo-600 via-purple-500 to-indigo-600 rounded-full shadow-inner">
+                    {/* Point Topology Nodes along Cable (Terminations & Joints only) */}
+                    {sortedPointNodes.map((node, i) => {
+                      const startVal = Number(node.startM ?? 0);
+                      const pct = Math.min(100, Math.max(0, (startVal / totalLen) * 100));
+                      const isJoint = node.type === 'joint';
+                      const isTerm = node.type.includes('termination');
+                      const lane = nodeLaneByIdx[i] || 0;
+
+                      const labelAlignClass =
+                        pct <= 12
+                          ? 'left-0 text-left'
+                          : pct >= 88
+                          ? 'right-0 text-right'
+                          : 'left-1/2 -translate-x-1/2 text-center';
+
+                      return (
+                        <div
+                          key={node.id || i}
+                          style={{ left: `${pct}%` }}
+                          className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 z-10 w-4 h-4 flex items-center justify-center"
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full border-2 border-white shadow ${
+                              isJoint ? 'bg-amber-400' : isTerm ? 'bg-emerald-400' : 'bg-indigo-400'
+                            }`}
+                            title={`${node.label} (${startVal} m)`}
+                          />
+                          <span
+                            title={`${node.label} (${startVal} m)`}
+                            className={`absolute ${lane === 1 ? 'top-10' : 'top-5'} ${labelAlignClass} text-[10px] font-bold text-slate-200 whitespace-nowrap bg-slate-950/90 border border-slate-700/70 px-1.5 py-0.5 rounded max-w-[210px] truncate`}
+                          >
+                            {node.label} ({startVal}m)
+                          </span>
+                        </div>
+                      );
+                    })}
+
+                    {/* PD Defect Pins overlaid along Cable */}
+                    {defects.map((def) => {
+                      const pct = Math.min(100, Math.max(0, (def.locationM / totalLen) * 100));
+                      const isSelected = activeDefect?.id === def.id;
+                      const badgeAlignClass =
+                        pct <= 12
+                          ? 'left-0'
+                          : pct >= 88
+                          ? 'right-0'
+                          : 'left-1/2 -translate-x-1/2';
+
+                      return (
+                        <button
+                          key={def.id}
+                          type="button"
+                          onClick={() => setActiveDefectId(def.id)}
+                          style={{ left: `${pct}%` }}
+                          className="absolute bottom-full mb-0 -translate-x-1/2 flex flex-col items-center z-20 cursor-pointer group w-0.5"
+                          title={`Defect #${def.defectNumber}: ${def.defectType} @ ${def.locationM} m (${def.maxChargeNc} nC)`}
+                        >
+                          <span
+                            className={`absolute bottom-3 ${badgeAlignClass} text-[9px] font-black px-2 py-0.5 rounded-full whitespace-nowrap shadow ${
+                              isSelected
+                                ? 'bg-red-500 text-white ring-2 ring-white'
+                                : 'bg-red-900/90 text-red-100 border border-red-400/60 group-hover:bg-red-600'
+                            }`}
+                          >
+                            ⚡ #{def.defectNumber} ({def.locationM}m)
+                          </span>
+                          <div className="w-0.5 h-3 bg-red-400" />
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              );
-            })}
 
-            {/* PD Defect Pins overlaid along Cable */}
-            {defects.map((def) => {
-              const pct = Math.min(100, Math.max(0, (def.locationM / Math.max(1, record.cableLengthM)) * 100));
-              const isSelected = activeDefect?.id === def.id;
-              return (
-                <button
-                  key={def.id}
-                  type="button"
-                  onClick={() => setActiveDefectId(def.id)}
-                  style={{ left: `${pct}%` }}
-                  className="absolute top-0 -translate-x-1/2 flex flex-col items-center z-20 cursor-pointer group"
-                  title={`Defect #${def.defectNumber}: ${def.defectType} @ ${def.locationM} m (${def.maxChargeNc} nC)`}
-                >
-                  <span
-                    className={`text-[9px] font-black px-1.5 py-0.5 rounded-full whitespace-nowrap shadow ${
-                      isSelected
-                        ? 'bg-red-500 text-white ring-2 ring-white'
-                        : 'bg-red-900/90 text-red-100 border border-red-400/60 group-hover:bg-red-600'
-                    }`}
-                  >
-                    ⚡ #{def.defectNumber} ({def.locationM}m)
-                  </span>
-                  <div className="w-0.5 h-3 bg-red-400" />
-                </button>
-              );
-            })}
-          </div>
+                {/* Cable Segments Strip (rendered below track so spans never collide with termination/joint dots) */}
+                {cableSegments.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-3 border-t border-slate-800/90 text-[10px] text-slate-300">
+                    {cableSegments.map((seg, idx) => (
+                      <span
+                        key={seg.id || idx}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-950/70 border border-indigo-500/30 font-mono tabular-nums"
+                      >
+                        <span className="w-2 h-2 rounded-full bg-indigo-400 shrink-0" />
+                        <span className="font-semibold text-indigo-200">{seg.label}</span>
+                        <span className="text-slate-400">
+                          {seg.startM}–{seg.endM} m ({seg.lengthM} m)
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
 
           {record.topology.length === 0 && (
             <p className="text-[11px] text-slate-400 text-center">

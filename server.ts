@@ -1639,6 +1639,330 @@ app.post('/api/drive/harden-permissions', async (req, res) => {
   }
 });
 
+// Delete all Google Drive folders & files (and local fallback upload folder) assigned to an asset
+app.post('/api/drive/delete-asset-folders', async (req, res) => {
+  try {
+    const authCheck = await verifyAuthorizedUploader(req, false);
+    if (!authCheck.authorized) {
+      res.status(authCheck.status).json({ success: false, error: authCheck.error });
+      return;
+    }
+
+    const { equipmentId, area, city, baseAreaFolderId, driveFileIds, clientToken } = req.body || {};
+    const rawEqId = String(equipmentId || '').trim();
+    if (!rawEqId || rawEqId.length < 2) {
+      res.status(400).json({ success: false, error: 'Valid equipmentId is required.' });
+      return;
+    }
+
+    const cleanArea = String(area || '').trim().toUpperCase();
+    const cleanEqId = sanitizePathSegment(rawEqId, '');
+    const RESERVED_NAMES = new Set([
+      '', 'GENERAL', 'ASSET', 'UNASSIGNED', 'UNASSIGNED_CITY',
+      'N1', 'N2', 'N3', 'C1', 'C2', 'C3', 'S1', 'S2', 'S3', 'NE1', 'NE2', 'NE3'
+    ]);
+    if (!cleanEqId || RESERVED_NAMES.has(cleanEqId.toUpperCase()) || /^pea\s+cable\s+asset\s+images/i.test(cleanEqId)) {
+      res.status(400).json({ success: false, error: 'Refusing to delete reserved or empty folder identifier.' });
+      return;
+    }
+
+    // 1. Clean up local fallback directory under UPLOADS_ROOT with strict path confinement
+    let deletedLocalDirsCount = 0;
+    const uploadsBase = path.resolve(UPLOADS_ROOT);
+    const localCandidateDirs = new Set<string>();
+
+    if (cleanArea && city) {
+      const safeArea = sanitizePathSegment(cleanArea, '');
+      const safeCity = sanitizePathSegment(String(city), '');
+      if (safeArea && safeCity) {
+        localCandidateDirs.add(path.join(uploadsBase, safeArea, safeCity, cleanEqId));
+      }
+    }
+
+    // Scan all area/city subfolders in UPLOADS_ROOT in case the asset moved cities earlier
+    try {
+      const areaDirs = fs.readdirSync(uploadsBase, { withFileTypes: true }).filter(d => d.isDirectory());
+      for (const aDir of areaDirs) {
+        const aPath = path.resolve(uploadsBase, aDir.name);
+        if (!aPath.startsWith(uploadsBase + path.sep)) continue;
+        let cityDirs: fs.Dirent[] = [];
+        try {
+          cityDirs = fs.readdirSync(aPath, { withFileTypes: true }).filter(d => d.isDirectory());
+        } catch (e) {
+          continue;
+        }
+        for (const cDir of cityDirs) {
+          if (cDir.name === cleanEqId) continue; // safety: skip if somehow matching eqId directly under area
+          const candidateEqDir = path.join(aPath, cDir.name, cleanEqId);
+          if (fs.existsSync(candidateEqDir)) {
+            localCandidateDirs.add(candidateEqDir);
+          }
+        }
+      }
+    } catch (e) {
+      // ignore if uploads dir scan fails
+    }
+
+    for (const candidateDir of localCandidateDirs) {
+      const resolvedTarget = path.resolve(candidateDir);
+      if (
+        resolvedTarget.startsWith(uploadsBase + path.sep) &&
+        path.basename(resolvedTarget) === cleanEqId &&
+        fs.existsSync(resolvedTarget)
+      ) {
+        fs.rmSync(resolvedTarget, { recursive: true, force: true });
+        deletedLocalDirsCount++;
+      }
+    }
+
+    // 2. Collect protected folder IDs (Area root folders must NEVER be deleted)
+    const protectedFolderIds = new Set<string>();
+    if (baseAreaFolderId && typeof baseAreaFolderId === 'string' && baseAreaFolderId.trim()) {
+      protectedFolderIds.add(baseAreaFolderId.trim());
+    }
+    const centralConfig = await fetchFirestoreDocument('admin_central_db', 'config');
+    if (centralConfig?.foldersByArea && typeof centralConfig.foldersByArea === 'object') {
+      Object.values(centralConfig.foldersByArea).forEach((id: any) => {
+        if (id && typeof id === 'string' && id.trim()) protectedFolderIds.add(id.trim());
+      });
+    }
+    const allAreas = ['N1', 'N2', 'N3', 'C1', 'C2', 'C3', 'S1', 'S2', 'S3', 'NE1', 'NE2', 'NE3'];
+    await Promise.all(
+      allAreas.map(async (ar) => {
+        const secDoc = await fetchFirestoreDocument('sector_spreadsheets', ar);
+        if (secDoc?.folderId && typeof secDoc.folderId === 'string' && secDoc.folderId.trim()) {
+          protectedFolderIds.add(secDoc.folderId.trim());
+        }
+      })
+    );
+
+    // Build deduplicated Drive token candidates (clientToken -> admin serverGoogleToken -> Service Account Drive token)
+    loadPersistedServerGoogleToken();
+    const tokenSet = new Set<string>();
+    const driveTokens: string[] = [];
+    const pushDriveToken = (t: string | null | undefined) => {
+      if (t && typeof t === 'string' && t.trim() && !tokenSet.has(t.trim())) {
+        tokenSet.add(t.trim());
+        driveTokens.push(t.trim());
+      }
+    };
+    pushDriveToken(typeof clientToken === 'string' ? clientToken : null);
+    pushDriveToken(serverGoogleToken);
+    pushDriveToken(await getServiceAccountDriveToken());
+
+    let deletedDriveFoldersCount = 0;
+    let deletedDriveFilesCount = 0;
+    const warnings: string[] = [];
+
+    if (driveTokens.length === 0) {
+      res.json({
+        success: true,
+        equipmentId: rawEqId,
+        deletedDriveFoldersCount: 0,
+        deletedDriveFilesCount: 0,
+        deletedLocalDirsCount,
+        warnings: ['No active Google Drive token configured on server; local upload folder cleaned if present.']
+      });
+      return;
+    }
+
+    const searchDriveWithTokens = async (q: string): Promise<{ id: string; name: string; mimeType?: string }[]> => {
+      const found = new Map<string, { id: string; name: string; mimeType?: string }>();
+      for (const tok of driveTokens) {
+        try {
+          const searchRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+            { headers: { Authorization: `Bearer ${tok}` } }
+          );
+          if (searchRes.ok) {
+            const data: any = await searchRes.json().catch(() => ({}));
+            for (const f of data?.files || []) {
+              if (f?.id && !found.has(f.id)) {
+                found.set(f.id, { id: f.id, name: f.name || '', mimeType: f.mimeType });
+              }
+            }
+          }
+        } catch (e) {}
+      }
+      return Array.from(found.values());
+    };
+
+    const deleteOrTrashDriveItem = async (itemId: string): Promise<boolean> => {
+      if (!itemId || protectedFolderIds.has(itemId)) return false;
+      for (const tok of driveTokens) {
+        try {
+          const delRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(itemId)}?supportsAllDrives=true`,
+            {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${tok}` }
+            }
+          );
+          if (delRes.ok || delRes.status === 404) {
+            return true;
+          }
+          if (delRes.status === 403 || delRes.status === 400) {
+            const trashRes = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(itemId)}?supportsAllDrives=true`,
+              {
+                method: 'PATCH',
+                headers: {
+                  Authorization: `Bearer ${tok}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ trashed: true })
+              }
+            );
+            if (trashRes.ok || trashRes.status === 404) {
+              return true;
+            }
+          }
+        } catch (e) {}
+      }
+      return false;
+    };
+
+    const deleteFolderTreeRecursive = async (folderId: string, depth = 0): Promise<void> => {
+      if (!folderId || protectedFolderIds.has(folderId) || depth > 5) return;
+      const children = await searchDriveWithTokens(`'${escapeServerDriveQuery(folderId)}' in parents and trashed = false`);
+      for (const child of children) {
+        if (protectedFolderIds.has(child.id)) continue;
+        if (child.mimeType === 'application/vnd.google-apps.folder') {
+          await deleteFolderTreeRecursive(child.id, depth + 1);
+        } else {
+          const ok = await deleteOrTrashDriveItem(child.id);
+          if (ok) deletedDriveFilesCount++;
+        }
+      }
+      const deletedSelf = await deleteOrTrashDriveItem(folderId);
+      if (deletedSelf) deletedDriveFoldersCount++;
+      else warnings.push(`Could not delete Drive folder ${folderId} (insufficient permissions on owning account).`);
+    };
+
+    // Discover target Area folder IDs
+    const targetAreaFolderIds = new Set<string>();
+    if (baseAreaFolderId && typeof baseAreaFolderId === 'string' && baseAreaFolderId.trim()) {
+      targetAreaFolderIds.add(baseAreaFolderId.trim());
+    }
+    if (cleanArea) {
+      const fsAreaFolder = await resolveAreaFolderIdFromFirestore(cleanArea);
+      if (fsAreaFolder) targetAreaFolderIds.add(fsAreaFolder);
+      const areaMatches = await searchDriveWithTokens(
+        `name = '${escapeServerDriveQuery(`PEA Cable Asset Images - ${cleanArea}`)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+      );
+      areaMatches.forEach((m) => targetAreaFolderIds.add(m.id));
+    }
+
+    const eqFolderNames = Array.from(new Set([cleanEqId, rawEqId].filter(Boolean)));
+    const targetAssetFolderIds = new Set<string>();
+
+    // Search inside Area -> City subfolders -> {cleanEqId} (plus direct child of Area if ever placed there)
+    for (const areaFId of targetAreaFolderIds) {
+      protectedFolderIds.add(areaFId);
+      const cityFolders = await searchDriveWithTokens(
+        `'${escapeServerDriveQuery(areaFId)}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+      );
+      for (const cFolder of cityFolders) {
+        if (eqFolderNames.some(n => cFolder.name.trim().toLowerCase() === n.toLowerCase())) {
+          targetAssetFolderIds.add(cFolder.id);
+          continue;
+        }
+        for (const eqName of eqFolderNames) {
+          const matches = await searchDriveWithTokens(
+            `'${escapeServerDriveQuery(cFolder.id)}' in parents and name = '${escapeServerDriveQuery(eqName)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+          );
+          matches.forEach((m) => {
+            if (!protectedFolderIds.has(m.id)) targetAssetFolderIds.add(m.id);
+          });
+        }
+      }
+    }
+
+    // Global Drive folder lookup by exact unique Equipment ID (>= 6 chars) to catch folders in previous/other cities
+    if (cleanEqId.length >= 6) {
+      for (const eqName of eqFolderNames) {
+        const globalMatches = await searchDriveWithTokens(
+          `name = '${escapeServerDriveQuery(eqName)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+        );
+        globalMatches.forEach((m) => {
+          if (
+            !protectedFolderIds.has(m.id) &&
+            !/^pea\s+cable\s+asset\s+images/i.test(m.name)
+          ) {
+            targetAssetFolderIds.add(m.id);
+          }
+        });
+      }
+    }
+
+    // Recursively delete every discovered asset folder and its subfolders/files
+    for (const assetFId of targetAssetFolderIds) {
+      await deleteFolderTreeRecursive(assetFId, 0);
+    }
+
+    // Clear in-memory folder cache entries referencing deleted folders or this equipmentId
+    for (const [cacheKey, cachedId] of Object.entries(serverDriveFolderCache)) {
+      if (targetAssetFolderIds.has(cachedId) || cacheKey.toLowerCase().includes(cleanEqId.toLowerCase())) {
+        delete serverDriveFolderCache[cacheKey];
+      }
+    }
+
+    // Also delete/trash any explicitly referenced non-folder Drive file IDs from the asset's media URLs
+    const extraFileIds: string[] = Array.isArray(driveFileIds)
+      ? Array.from(new Set(driveFileIds.map((id: any) => String(id || '').trim()).filter(Boolean)))
+      : [];
+
+    for (const fId of extraFileIds) {
+      if (protectedFolderIds.has(fId) || targetAssetFolderIds.has(fId)) continue;
+      let isFolderOrDeleted = false;
+      for (const tok of driveTokens) {
+        try {
+          const metaRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fId)}?fields=id,mimeType,trashed&supportsAllDrives=true`,
+            { headers: { Authorization: `Bearer ${tok}` } }
+          );
+          if (metaRes.status === 404) {
+            isFolderOrDeleted = true;
+            break;
+          }
+          if (metaRes.ok) {
+            const meta: any = await metaRes.json().catch(() => ({}));
+            if (meta?.trashed) {
+              isFolderOrDeleted = true;
+              break;
+            }
+            if (meta?.mimeType === 'application/vnd.google-apps.folder') {
+              isFolderOrDeleted = true;
+              break;
+            }
+            break;
+          }
+        } catch (e) {}
+      }
+      if (!isFolderOrDeleted) {
+        const deleted = await deleteOrTrashDriveItem(fId);
+        if (deleted) deletedDriveFilesCount++;
+      }
+    }
+
+    console.log(
+      `[Drive Delete] ${authCheck.email} (${authCheck.role}) deleted folders for '${rawEqId}': driveFolders=${deletedDriveFoldersCount}, driveFiles=${deletedDriveFilesCount}, localDirs=${deletedLocalDirsCount}`
+    );
+
+    res.json({
+      success: true,
+      equipmentId: rawEqId,
+      deletedDriveFoldersCount,
+      deletedDriveFilesCount,
+      deletedLocalDirsCount,
+      warnings
+    });
+  } catch (err: any) {
+    console.error('[Drive Delete Asset Folders Exception]:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to delete asset folders' });
+  }
+});
+
 function normalizeSpreadsheetId(rawId: any): string {
   const val = String(rawId || '').trim();
   if (!val) return '';
@@ -1647,8 +1971,151 @@ function normalizeSpreadsheetId(rawId: any): string {
   return val;
 }
 
+const SERVER_PD_DIAGNOSTIC_HEADERS = [
+  'Number', 'Timestamp', 'Name of user or admin', 'Equipment ID', 'PEA Number (ID)',
+  'Voltage Level (kV)', 'City', 'Equipment type', 'Location type', 'Substation',
+  'Online PRPD Picture URL', 'Online PRPD Phase', 'Online PD Amplitude (mV / pC)',
+  'Online PD Pulse Rate (pps)', 'Online PD Phase Range', 'Online PD Defect Classification', 'Online PD Severity',
+  'Offline PDF Report URL', 'Offline PDF Report Name', 'Offline Test Voltage (kV)',
+  'Offline Max Discharge Qmax (nC)', 'Offline TDR Defect Location (m)', 'Offline Inception Voltage (kV)',
+  'Offline Defect Classification', 'Offline IEEE 400.2 Status', '3x3 Failure Risk Level', 'Diagnostic & Maintenance Summary',
+  'Offline Test Date', 'Offline Cable Length (m)', 'Offline Cable Topology JSON', 'Offline Number of Defects',
+  'TD Stage 1 Voltage (0.5 U0 kV)', 'TD Stage 1 Mean (E-3)', 'TD Stage 1 SDTD (E-3)',
+  'TD Stage 2 Voltage (1.0 U0 kV)', 'TD Stage 2 Mean (E-3)', 'TD Stage 2 SDTD (E-3)',
+  'TD Stage 3 Voltage (1.5 U0 kV)', 'TD Stage 3 Mean (E-3)', 'TD Stage 3 SDTD (E-3)',
+  'TD Delta Tip-Up (E-3)', 'TD IEEE 400.2-2024 Criteria', 'Offline Individual Defects JSON',
+  'Online PRPD Channel', 'Online PD Avg Amplitude (mV / pC)'
+];
+
+// Ensure 'PD & Diagnostic Data' tab exists with >= 52 columns and A1:AS1 headers (preserves all row 2+ data)
+async function ensurePdDiagnosticTabAndHeaders(
+  spreadsheetId: string,
+  token: string
+): Promise<{ ok: boolean; status: number; data: any; pdTitle: string; updated: boolean }> {
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=properties.title,sheets.properties`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const metaData = await metaRes.json().catch(() => ({}));
+  if (!metaRes.ok) {
+    return { ok: false, status: metaRes.status, data: metaData, pdTitle: 'PD & Diagnostic Data', updated: false };
+  }
+
+  const sheets = metaData?.sheets || [];
+  let pdSheet = sheets.find((s: any) => {
+    const t = String(s?.properties?.title || '').toLowerCase().trim();
+    return (t.includes('pd') && t.includes('diagnostic')) || t === 'pd data' || t === 'sheet4';
+  });
+
+  let pdTitle = pdSheet?.properties?.title || 'PD & Diagnostic Data';
+  let pdSheetId = pdSheet?.properties?.sheetId;
+  let updated = false;
+
+  if (!pdSheet) {
+    const addRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          requests: [
+            {
+              addSheet: {
+                properties: {
+                  title: 'PD & Diagnostic Data',
+                  gridProperties: {
+                    frozenRowCount: 1,
+                    columnCount: 52
+                  }
+                }
+              }
+            }
+          ]
+        })
+      }
+    );
+    const addData = await addRes.json().catch(() => ({}));
+    if (!addRes.ok) {
+      return { ok: false, status: addRes.status, data: addData, pdTitle, updated: false };
+    }
+    pdSheetId = addData?.replies?.[0]?.addSheet?.properties?.sheetId;
+    pdTitle = 'PD & Diagnostic Data';
+    updated = true;
+  } else {
+    const currentCols = pdSheet.properties?.gridProperties?.columnCount || 26;
+    if (pdSheetId !== undefined && currentCols < 52) {
+      await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            requests: [
+              {
+                updateSheetProperties: {
+                  properties: {
+                    sheetId: pdSheetId,
+                    gridProperties: {
+                      columnCount: 52,
+                      frozenRowCount: 1
+                    }
+                  },
+                  fields: 'gridProperties(columnCount,frozenRowCount)'
+                }
+              }
+            ]
+          })
+        }
+      ).catch(() => {});
+      updated = true;
+    }
+  }
+
+  const hdrRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`'${pdTitle}'!A1:AZ1`)}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const hdrData = await hdrRes.json().catch(() => ({}));
+  const existingHeaders: string[] = hdrData?.values?.[0] || [];
+  const needsHeaderWrite =
+    existingHeaders.length < SERVER_PD_DIAGNOSTIC_HEADERS.length ||
+    SERVER_PD_DIAGNOSTIC_HEADERS.some((h, idx) => String(existingHeaders[idx] || '').trim() !== h);
+
+  if (needsHeaderWrite) {
+    const hdrRange = `'${pdTitle}'!A1:AS1`;
+    const putHdrRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(hdrRange)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          range: hdrRange,
+          majorDimension: 'ROWS',
+          values: [SERVER_PD_DIAGNOSTIC_HEADERS]
+        })
+      }
+    );
+    const putHdrData = await putHdrRes.json().catch(() => ({}));
+    if (!putHdrRes.ok) {
+      return { ok: false, status: putHdrRes.status, data: putHdrData, pdTitle, updated };
+    }
+    updated = true;
+  }
+
+  return { ok: true, status: 200, data: { pdTitle, updated }, pdTitle, updated };
+}
+
 // Helper to ensure spreadsheet sheet has enough columns and valid tab name
-async function autoHealSheetGrid(spreadsheetId: string, token: string, minCols: number = 46): Promise<{ titleMap: Record<string, string> }> {
+async function autoHealSheetGrid(spreadsheetId: string, token: string, minCols: number = 52): Promise<{ titleMap: Record<string, string> }> {
   const titleMap: Record<string, string> = {};
   try {
     const metaRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties`, {
@@ -1672,7 +2139,7 @@ async function autoHealSheetGrid(spreadsheetId: string, token: string, minCols: 
       } else if (lower.includes('visual') || lower === 'sheet3') {
         titleMap['Visual & Thermal Images'] = title;
         titleMap['Visual & Thermal'] = title;
-      } else if (lower.includes('pd') || lower.includes('diagnostic') || lower === 'sheet4') {
+      } else if ((lower.includes('pd') && lower.includes('diagnostic')) || lower === 'pd data' || lower === 'sheet4') {
         titleMap['PD & Diagnostic Data'] = title;
       }
 
@@ -1797,6 +2264,125 @@ async function executeSheetsWriteWithFallback(
   return { ok: false, status: lastStatus, data: lastData, errorMessage: lastErrorMsg };
 }
 
+function toServerBangkokTimestamp(rawVal: any): string {
+  if (rawVal === undefined || rawVal === null) return '';
+  const str = String(rawVal).trim();
+  if (!str) return '';
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(str)) return str;
+  const parsed = new Date(str);
+  if (isNaN(parsed.getTime())) return str;
+  const bkk = new Date(parsed.getTime() + 7 * 60 * 60 * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${bkk.getUTCFullYear()}-${pad(bkk.getUTCMonth() + 1)}-${pad(bkk.getUTCDate())} ${pad(bkk.getUTCHours())}:${pad(bkk.getUTCMinutes())}:${pad(bkk.getUTCSeconds())}`;
+}
+
+async function readLiveSpreadsheetTabsServer(
+  spreadsheetId: string,
+  token: string
+): Promise<{
+  googleRes: Response;
+  data: {
+    genTitle: string;
+    engTitle: string;
+    visTitle: string;
+    pdTitle: string;
+    genRows: any[][];
+    engRows: any[][];
+    visRows: any[][];
+    pdRows: any[][];
+  };
+  rawError?: any;
+}> {
+  const metaRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=properties.title,sheets.properties`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const metaData = await metaRes.json().catch(() => ({}));
+  if (!metaRes.ok) {
+    return {
+      googleRes: metaRes,
+      data: {
+        genTitle: 'General Information',
+        engTitle: 'Engineering Information',
+        visTitle: 'Visual & Thermal Images',
+        pdTitle: 'PD & Diagnostic Data',
+        genRows: [],
+        engRows: [],
+        visRows: [],
+        pdRows: []
+      },
+      rawError: metaData
+    };
+  }
+
+  const sheets: any[] = metaData?.sheets || [];
+  const findTab = (matcher: (t: string) => boolean, fallbackIdx?: number) => {
+    const exact = sheets.find((s) => matcher(String(s?.properties?.title || '').toLowerCase().trim()));
+    if (exact?.properties?.title) return String(exact.properties.title);
+    if (fallbackIdx !== undefined && sheets[fallbackIdx]?.properties?.title) {
+      return String(sheets[fallbackIdx].properties.title);
+    }
+    return null;
+  };
+
+  const genTitle = findTab((t) => t.includes('general') || t === 'sheet1', 0) || 'General Information';
+  const engTitle = findTab((t) => t.includes('engineering') || t === 'sheet2', 1);
+  const visTitle = findTab((t) => t.includes('visual') || t.includes('thermal') || t.includes('image') || t === 'sheet3', 2);
+  const pdTitle = findTab((t) => (t.includes('pd') && t.includes('diagnostic')) || t === 'pd data' || t === 'sheet4');
+
+  const ranges: string[] = [`'${genTitle}'!A1:AZ`];
+  const idxMap: { gen: number; eng?: number; vis?: number; pd?: number } = { gen: 0 };
+  if (engTitle) {
+    idxMap.eng = ranges.length;
+    ranges.push(`'${engTitle}'!A1:AZ`);
+  }
+  if (visTitle) {
+    idxMap.vis = ranges.length;
+    ranges.push(`'${visTitle}'!A1:AZ`);
+  }
+  if (pdTitle) {
+    idxMap.pd = ranges.length;
+    ranges.push(`'${pdTitle}'!A1:AZ`);
+  }
+
+  const batchRes = await fetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?${ranges.map((r) => `ranges=${encodeURIComponent(r)}`).join('&')}&majorDimension=ROWS`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const batchData = await batchRes.json().catch(() => ({}));
+  if (!batchRes.ok) {
+    return {
+      googleRes: batchRes,
+      data: {
+        genTitle,
+        engTitle: engTitle || 'Engineering Information',
+        visTitle: visTitle || 'Visual & Thermal Images',
+        pdTitle: pdTitle || 'PD & Diagnostic Data',
+        genRows: [],
+        engRows: [],
+        visRows: [],
+        pdRows: []
+      },
+      rawError: batchData
+    };
+  }
+
+  const valueRanges: any[] = batchData?.valueRanges || [];
+  return {
+    googleRes: batchRes,
+    data: {
+      genTitle,
+      engTitle: engTitle || 'Engineering Information',
+      visTitle: visTitle || 'Visual & Thermal Images',
+      pdTitle: pdTitle || 'PD & Diagnostic Data',
+      genRows: valueRanges[idxMap.gen]?.values || [],
+      engRows: idxMap.eng !== undefined ? (valueRanges[idxMap.eng]?.values || []) : [],
+      visRows: idxMap.vis !== undefined ? (valueRanges[idxMap.vis]?.values || []) : [],
+      pdRows: idxMap.pd !== undefined ? (valueRanges[idxMap.pd]?.values || []) : []
+    }
+  };
+}
+
 // Google Sheets Write/Update Row Proxy
 app.post('/api/sheets/update-row', async (req, res) => {
   if (req.headers['x-pea-user-email'] || req.body?.userEmail) {
@@ -1816,6 +2402,17 @@ app.post('/api/sheets/update-row', async (req, res) => {
   try {
     const result = await executeSheetsWriteWithFallback(clientToken, 'update Google Sheets row', async (effectiveToken) => {
       let targetRange = range;
+      const isPdTarget = /pd.*diagnostic/i.test(targetRange);
+      if (isPdTarget) {
+        const pdEnsure = await ensurePdDiagnosticTabAndHeaders(spreadsheetId, effectiveToken);
+        if (!pdEnsure.ok && (pdEnsure.status === 401 || pdEnsure.status === 403)) {
+          return { googleRes: { ok: false, status: pdEnsure.status } as Response, data: pdEnsure.data };
+        }
+        if (pdEnsure.ok && pdEnsure.pdTitle && targetRange.includes('PD & Diagnostic Data')) {
+          targetRange = targetRange.replace('PD & Diagnostic Data', pdEnsure.pdTitle);
+        }
+      }
+
       const sendUpdate = async (rng: string) => {
         const encodedRange = encodeURIComponent(rng);
         return await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodedRange}?valueInputOption=USER_ENTERED`, {
@@ -1838,7 +2435,7 @@ app.post('/api/sheets/update-row', async (req, res) => {
       // Only auto-heal grid dimensions/tab names if auth succeeded (not 401/403)
       if (!googleRes.ok && googleRes.status !== 401 && googleRes.status !== 403) {
         console.warn('[Sheets Update Proxy Notice] Initial update failed, auto-healing grid...', data?.error?.message);
-        const { titleMap } = await autoHealSheetGrid(spreadsheetId, effectiveToken, 46);
+        const { titleMap } = await autoHealSheetGrid(spreadsheetId, effectiveToken, 52);
 
         for (const [standardTitle, realTitle] of Object.entries(titleMap)) {
           if (targetRange.includes(`'${standardTitle}'`) || targetRange.startsWith(standardTitle)) {
@@ -1886,10 +2483,21 @@ app.post('/api/sheets/append-row', async (req, res) => {
   try {
     const result = await executeSheetsWriteWithFallback(clientToken, 'append Google Sheets row', async (effectiveToken) => {
       let targetSheetName = sheetName;
+      const isPdTarget = /pd.*diagnostic/i.test(targetSheetName);
+      if (isPdTarget) {
+        const pdEnsure = await ensurePdDiagnosticTabAndHeaders(spreadsheetId, effectiveToken);
+        if (!pdEnsure.ok && (pdEnsure.status === 401 || pdEnsure.status === 403)) {
+          return { googleRes: { ok: false, status: pdEnsure.status } as Response, data: pdEnsure.data };
+        }
+        if (pdEnsure.ok && pdEnsure.pdTitle) {
+          targetSheetName = pdEnsure.pdTitle;
+        }
+      }
+
       const sendAppend = async (sName: string) => {
         const range = `'${sName}'!A1`;
         const encodedRange = encodeURIComponent(range);
-        return await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodedRange}:append?valueInputOption=USER_ENTERED`, {
+        return await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodedRange}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${effectiveToken}`,
@@ -1909,7 +2517,7 @@ app.post('/api/sheets/append-row', async (req, res) => {
       // Only auto-heal grid dimensions/tab names if auth succeeded (not 401/403)
       if (!googleRes.ok && googleRes.status !== 401 && googleRes.status !== 403) {
         console.warn('[Sheets Append Proxy Notice] Initial append failed, auto-healing grid...', data?.error?.message);
-        const { titleMap } = await autoHealSheetGrid(spreadsheetId, effectiveToken, 46);
+        const { titleMap } = await autoHealSheetGrid(spreadsheetId, effectiveToken, 52);
         if (titleMap[targetSheetName]) {
           targetSheetName = titleMap[targetSheetName];
         }
@@ -1978,7 +2586,7 @@ app.post('/api/sheets/batch-update', async (req, res) => {
       // Auto-heal grid dimensions and tab names if failed (not 401/403)
       if (!googleRes.ok && googleRes.status !== 401 && googleRes.status !== 403) {
         console.warn('[Sheets Batch Update Notice] Initial batchUpdate failed, attempting auto-heal...', data?.error?.message);
-        const { titleMap } = await autoHealSheetGrid(spreadsheetId, effectiveToken, 46);
+        const { titleMap } = await autoHealSheetGrid(spreadsheetId, effectiveToken, 52);
 
         currentUpdates = updates.map((u: any) => {
           let rng = u.range;
@@ -2007,6 +2615,369 @@ app.post('/api/sheets/batch-update', async (req, res) => {
   } catch (err: any) {
     console.error('[Sheets Batch Update Exception]:', err);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Resolve exact 1-based sheet row indices & live tab metadata/headers for a specific Equipment ID
+app.post('/api/sheets/resolve-row-indices', async (req, res) => {
+  const authCheck = await verifyAuthorizedUploader(req, false);
+  if (!authCheck.authorized) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  const {
+    spreadsheetId: rawSpreadsheetId,
+    equipmentId,
+    recordNumber,
+    recordTimestamp,
+    token: clientToken
+  } = req.body || {};
+
+  const spreadsheetId = normalizeSpreadsheetId(rawSpreadsheetId);
+  const searchId = String(equipmentId || '').trim().toLowerCase();
+  if (!spreadsheetId || !searchId) {
+    res.status(400).json({ success: false, error: 'spreadsheetId and equipmentId are required.' });
+    return;
+  }
+
+  try {
+    const outcome = await executeSheetsWriteWithFallback(
+      clientToken,
+      `resolve row indices for '${equipmentId}' in ${spreadsheetId}`,
+      async (effectiveToken) => {
+        const read = await readLiveSpreadsheetTabsServer(spreadsheetId, effectiveToken);
+        return {
+          googleRes: read.googleRes,
+          data: read.googleRes.ok ? read.data : (read.rawError || read.data)
+        };
+      }
+    );
+
+    if (!outcome.ok || !outcome.data) {
+      res.status(outcome.status || 500).json({
+        success: false,
+        error: outcome.errorMessage || 'Failed to read spreadsheet for row resolution.'
+      });
+      return;
+    }
+
+    const { genTitle, engTitle, visTitle, pdTitle, genRows, engRows, visRows, pdRows } = outcome.data;
+    const cleanStr = (v: any) => (v === undefined || v === null ? '' : String(v).trim());
+    const normHdr = (h: any) => cleanStr(h).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+    const targetNormTs = toServerBangkokTimestamp(recordTimestamp);
+    const targetMinKey = targetNormTs ? targetNormTs.slice(0, 16) : '';
+    const parsedRecNum = recordNumber !== undefined && recordNumber !== null && recordNumber !== '' ? parseInt(String(recordNumber), 10) : NaN;
+    const hasRecNum = !isNaN(parsedRecNum) && parsedRecNum > 0;
+
+    const findLastIdx = (rows: any[][], pred: (r: any[]) => boolean) => {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (pred(rows[i])) return i;
+      }
+      return -1;
+    };
+
+    const resolveInTab = (rows: any[][], isGeneralTab: boolean) => {
+      const headers: string[] = rows[0] || [];
+      const dataRows = rows.slice(1);
+      const eqColIdx = headers.findIndex((h) => normHdr(h) === 'equipmentid');
+      const matchesEq = (r: any[]) => {
+        if (!Array.isArray(r)) return false;
+        if (eqColIdx !== -1 && r.length > eqColIdx && cleanStr(r[eqColIdx]).toLowerCase() === searchId) return true;
+        if (isGeneralTab) {
+          if (r.length > 32 && cleanStr(r[32]).toLowerCase() === searchId) return true;
+          if (r.length > 31 && cleanStr(r[31]).toLowerCase() === searchId) return true;
+        } else {
+          if (r.length > 3 && cleanStr(r[3]).toLowerCase() === searchId) return true;
+        }
+        return false;
+      };
+
+      const matchesTs = (r: any[]) => {
+        if (!targetNormTs) return false;
+        const rowTs = toServerBangkokTimestamp(r?.[1]);
+        if (!rowTs) return false;
+        return rowTs === targetNormTs || (targetMinKey && rowTs.slice(0, 16) === targetMinKey);
+      };
+
+      // Strictly require equipmentId match in every strategy to prevent clobbering another asset's row
+      let idx = -1;
+      if (targetNormTs) {
+        idx = findLastIdx(dataRows, (r) => matchesEq(r) && matchesTs(r));
+      }
+      if (idx === -1 && hasRecNum) {
+        idx = findLastIdx(dataRows, (r) => matchesEq(r) && parseInt(String(r?.[0] || ''), 10) === parsedRecNum);
+      }
+      if (idx === -1) {
+        idx = findLastIdx(dataRows, matchesEq);
+      }
+
+      const existingRow = idx !== -1 ? dataRows[idx] : [];
+      const existingNum = existingRow.length > 0 && cleanStr(existingRow[0]) !== '' ? existingRow[0] : undefined;
+      return {
+        rowIndex: idx !== -1 ? idx + 2 : -1,
+        headers,
+        existingRow,
+        rowNumber: existingNum
+      };
+    };
+
+    const genRes = resolveInTab(genRows, true);
+    const engRes = resolveInTab(engRows, false);
+    const visRes = resolveInTab(visRows, false);
+    const pdRes = resolveInTab(pdRows, false);
+
+    res.json({
+      success: true,
+      spreadsheetId,
+      genRowIndex: genRes.rowIndex,
+      engRowIndex: engRes.rowIndex,
+      visRowIndex: visRes.rowIndex,
+      pdRowIndex: pdRes.rowIndex,
+      genTitle,
+      engTitle,
+      visTitle,
+      pdTitle,
+      genHeaders: genRes.headers,
+      engHeaders: engRes.headers,
+      visHeaders: visRes.headers,
+      pdHeaders: pdRes.headers,
+      genExistingRow: genRes.existingRow,
+      engExistingRow: engRes.existingRow,
+      visExistingRow: visRes.existingRow,
+      genRowNumber: genRes.rowNumber,
+      engRowNumber: engRes.rowNumber,
+      visRowNumber: visRes.rowNumber
+    });
+  } catch (err: any) {
+    console.error('[Sheets Resolve Row Indices Exception]:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to resolve sheet row indices.' });
+  }
+});
+
+// Delete all rows belonging to a specific Equipment ID across every tab in the target Google Sheet(s)
+app.post('/api/sheets/delete-asset', async (req, res) => {
+  const authCheck = await verifyAuthorizedUploader(req, false);
+  if (!authCheck.authorized) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  try {
+    const { spreadsheetId: rawSingleId, spreadsheetIds: bodyIds, equipmentId, token: clientToken } = req.body || {};
+    const targetEqId = String(equipmentId || '').trim();
+    if (!targetEqId || targetEqId.length < 2) {
+      res.status(400).json({ success: false, error: 'Valid equipmentId is required.' });
+      return;
+    }
+
+    const idSet = new Set<string>();
+    const singleClean = normalizeSpreadsheetId(rawSingleId);
+    if (singleClean) idSet.add(singleClean);
+    if (Array.isArray(bodyIds)) {
+      bodyIds.forEach((raw: any) => {
+        const clean = normalizeSpreadsheetId(raw);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const targetIds = Array.from(idSet);
+    if (targetIds.length === 0) {
+      res.status(400).json({ success: false, error: 'At least one valid spreadsheetId is required.' });
+      return;
+    }
+
+    const targetEqLower = targetEqId.toLowerCase();
+    let totalDeletedRows = 0;
+    const spreadsheetResults: {
+      spreadsheetId: string;
+      title: string;
+      deletedRows: number;
+      tabCounts: Record<string, number>;
+      status: 'deleted' | 'not_found' | 'error';
+      message?: string;
+    }[] = [];
+
+    for (const spId of targetIds) {
+      let spTitle = spId;
+      let spDeletedRows = 0;
+      const tabCounts: Record<string, number> = {};
+
+      const outcome = await executeSheetsWriteWithFallback(
+        clientToken,
+        `delete asset '${targetEqId}' from spreadsheet ${spId}`,
+        async (effectiveToken) => {
+          const metaRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}?fields=properties.title,sheets.properties`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          const metaData = await metaRes.json().catch(() => ({}));
+          if (!metaRes.ok) {
+            return { googleRes: metaRes, data: metaData };
+          }
+
+          spTitle = metaData?.properties?.title || spId;
+          const sheets: any[] = metaData?.sheets || [];
+          if (sheets.length === 0) {
+            return { googleRes: metaRes, data: { skipped: true } };
+          }
+
+          const rangeParams = sheets
+            .map((s) => `ranges=${encodeURIComponent(`'${s.properties.title}'!A1:AZ`)}`)
+            .join('&');
+
+          const valuesRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values:batchGet?${rangeParams}&majorDimension=ROWS`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          const valuesData = await valuesRes.json().catch(() => ({}));
+          if (!valuesRes.ok) {
+            return { googleRes: valuesRes, data: valuesData };
+          }
+
+          const valueRanges: any[] = valuesData?.valueRanges || [];
+          const deleteRequests: any[] = [];
+          spDeletedRows = 0;
+
+          sheets.forEach((sheetObj: any, tabIdx: number) => {
+            const props = sheetObj?.properties;
+            if (!props || props.sheetId === undefined || props.sheetId === null) return;
+            const title = String(props.title || '');
+            const lowerTitle = title.toLowerCase().trim();
+            const rows: any[][] = valueRanges[tabIdx]?.values || [];
+            if (rows.length <= 1) {
+              tabCounts[title] = 0;
+              return;
+            }
+
+            const headerRow: any[] = rows[0] || [];
+            let eqColIdx = headerRow.findIndex(
+              (h) => String(h || '').toLowerCase().trim().replace(/[^a-z0-9]/g, '') === 'equipmentid'
+            );
+            if (eqColIdx === -1) {
+              if (lowerTitle.includes('general') || lowerTitle === 'sheet1' || tabIdx === 0) {
+                eqColIdx = 32; // Column AG
+              } else {
+                eqColIdx = 3; // Column D (Engineering, Visual & Thermal, PD & Diagnostic Data)
+              }
+            }
+
+            const matchingIndices: number[] = [];
+            for (let r = 1; r < rows.length; r++) {
+              const cellVal = String(rows[r]?.[eqColIdx] || '').trim().toLowerCase();
+              if (cellVal && cellVal === targetEqLower) {
+                matchingIndices.push(r);
+              }
+            }
+
+            tabCounts[title] = matchingIndices.length;
+            spDeletedRows += matchingIndices.length;
+
+            if (matchingIndices.length > 0) {
+              // Group contiguous indices and sort descending so lower indices never shift during batch deletion
+              matchingIndices.sort((a, b) => b - a);
+              let blockEnd = matchingIndices[0] + 1;
+              let blockStart = matchingIndices[0];
+
+              for (let k = 1; k < matchingIndices.length; k++) {
+                const idx = matchingIndices[k];
+                if (idx === blockStart - 1) {
+                  blockStart = idx;
+                } else {
+                  deleteRequests.push({
+                    deleteDimension: {
+                      range: {
+                        sheetId: props.sheetId,
+                        dimension: 'ROWS',
+                        startIndex: blockStart,
+                        endIndex: blockEnd
+                      }
+                    }
+                  });
+                  blockStart = idx;
+                  blockEnd = idx + 1;
+                }
+              }
+              deleteRequests.push({
+                deleteDimension: {
+                  range: {
+                    sheetId: props.sheetId,
+                    dimension: 'ROWS',
+                    startIndex: blockStart,
+                    endIndex: blockEnd
+                  }
+                }
+              });
+            }
+          });
+
+          if (deleteRequests.length === 0) {
+            return { googleRes: valuesRes, data: { deletedRows: 0 } };
+          }
+
+          const batchRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${effectiveToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({ requests: deleteRequests })
+            }
+          );
+          const batchData = await batchRes.json().catch(() => ({}));
+          return { googleRes: batchRes, data: batchData };
+        }
+      );
+
+      if (!outcome.ok) {
+        spreadsheetResults.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          deletedRows: 0,
+          tabCounts,
+          status: 'error',
+          message: outcome.errorMessage || `HTTP ${outcome.status}`
+        });
+      } else {
+        totalDeletedRows += spDeletedRows;
+        spreadsheetResults.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          deletedRows: spDeletedRows,
+          tabCounts,
+          status: spDeletedRows > 0 ? 'deleted' : 'not_found'
+        });
+      }
+    }
+
+    const failedSheets = spreadsheetResults.filter((r) => r.status === 'error');
+    if (failedSheets.length === spreadsheetResults.length) {
+      res.status(502).json({
+        success: false,
+        equipmentId: targetEqId,
+        deletedRowsTotal: 0,
+        spreadsheetResults,
+        error: failedSheets[0]?.message || 'Failed to delete asset rows from Google Sheets.'
+      });
+      return;
+    }
+
+    console.log(
+      `[Sheets Delete] ${authCheck.email} (${authCheck.role}) deleted ${totalDeletedRows} row(s) for '${targetEqId}' across ${spreadsheetResults.length} spreadsheet(s).`
+    );
+
+    res.json({
+      success: true,
+      equipmentId: targetEqId,
+      deletedRowsTotal: totalDeletedRows,
+      spreadsheetResults
+    });
+  } catch (err: any) {
+    console.error('[Sheets Delete Asset Exception]:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to delete asset from Google Sheets' });
   }
 });
 
@@ -2391,8 +3362,95 @@ app.post('/api/sheets/ensure-general-phase-col-ai', async (req, res) => {
   }
 });
 
-// Google Sheets Data Proxy endpoint (for credential login & unauthenticated fetch)
+// Ensure Tab 4 ("PD & Diagnostic Data") exists with all 45 headers (A1:AS1) and >= 52 columns across all 12 sheets
+app.post('/api/sheets/ensure-pd-diagnostic-schema', async (req, res) => {
+  const authCheck = await verifyAuthorizedUploader(req, false);
+  if (!authCheck.authorized) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  try {
+    const { spreadsheetIds: bodyIds, token: clientToken } = req.body || {};
+    const idSet = new Set<string>();
+    if (Array.isArray(bodyIds)) {
+      bodyIds.forEach((raw: any) => {
+        const clean = normalizeSpreadsheetId(raw);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const centralConfig = await fetchFirestoreDocument('admin_central_db', 'config');
+    if (centralConfig?.spreadsheetsByArea && typeof centralConfig.spreadsheetsByArea === 'object') {
+      Object.values(centralConfig.spreadsheetsByArea).forEach((id: any) => {
+        const clean = normalizeSpreadsheetId(id);
+        if (clean) idSet.add(clean);
+      });
+    }
+    if (Array.isArray(centralConfig?.spreadsheetIds)) {
+      centralConfig.spreadsheetIds.forEach((id: any) => {
+        const clean = normalizeSpreadsheetId(id);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const allAreas = ['N1', 'N2', 'N3', 'C1', 'C2', 'C3', 'S1', 'S2', 'S3', 'NE1', 'NE2', 'NE3'];
+    await Promise.all(
+      allAreas.map(async (area) => {
+        const secDoc = await fetchFirestoreDocument('sector_spreadsheets', area);
+        const clean = normalizeSpreadsheetId(secDoc?.spreadsheetId);
+        if (clean) idSet.add(clean);
+      })
+    );
+
+    const targetIds = Array.from(idSet);
+    if (targetIds.length === 0) {
+      res.status(400).json({ success: false, error: 'No regional spreadsheet IDs found to update.' });
+      return;
+    }
+
+    const results: { spreadsheetId: string; status: 'updated' | 'already_present' | 'error'; message?: string }[] = [];
+    for (const spId of targetIds) {
+      let sheetResult: { status: 'updated' | 'already_present' | 'error'; message?: string } = { status: 'error' };
+      const outcome = await executeSheetsWriteWithFallback(
+        clientToken,
+        `ensure Tab 4 PD & Diagnostic schema on ${spId}`,
+        async (effectiveToken) => {
+          const ensured = await ensurePdDiagnosticTabAndHeaders(spId, effectiveToken);
+          if (!ensured.ok) {
+            return { googleRes: { ok: false, status: ensured.status } as Response, data: ensured.data };
+          }
+          sheetResult = ensured.updated
+            ? { status: 'updated', message: `Upgraded '${ensured.pdTitle}' to 45 columns (A1:AS1)` }
+            : { status: 'already_present', message: `Verified '${ensured.pdTitle}' (A1:AS1)` };
+          return { googleRes: { ok: true, status: 200 } as Response, data: ensured.data };
+        }
+      );
+
+      if (!outcome.ok) {
+        results.push({ spreadsheetId: spId, status: 'error', message: outcome.errorMessage || `HTTP ${outcome.status}` });
+      } else {
+        results.push({ spreadsheetId: spId, ...sheetResult });
+      }
+    }
+
+    res.json({
+      success: true,
+      totalChecked: results.length,
+      updatedCount: results.filter((r) => r.status === 'updated').length,
+      alreadyPresentCount: results.filter((r) => r.status === 'already_present').length,
+      failedCount: results.filter((r) => r.status === 'error').length,
+      results
+    });
+  } catch (err: any) {
+    console.error('[Ensure PD Diagnostic Schema Exception]:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to ensure PD & Diagnostic Data schema across sheets' });
+  }
+});
+
+// Google Sheets Data Proxy endpoint (prefers live Sheets API v4 via server token / SA, falls back to GViz CSV)
 app.get('/api/sheets/data', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   const spreadsheetId = normalizeSpreadsheetId(req.query.spreadsheetId as string);
   if (!spreadsheetId) {
     res.status(400).json({ error: 'spreadsheetId query param is required.' });
@@ -2400,6 +3458,38 @@ app.get('/api/sheets/data', async (req, res) => {
   }
 
   try {
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : undefined;
+
+    // 1. Prefer live Google Sheets API v4 (zero CDN staleness + supports private sheets)
+    const liveOutcome = await executeSheetsWriteWithFallback(
+      bearerToken,
+      `read live Google Sheets data for ${spreadsheetId}`,
+      async (effectiveToken) => {
+        const read = await readLiveSpreadsheetTabsServer(spreadsheetId, effectiveToken);
+        return {
+          googleRes: read.googleRes,
+          data: read.googleRes.ok ? read.data : (read.rawError || read.data)
+        };
+      }
+    );
+
+    if (liveOutcome.ok && liveOutcome.data && Array.isArray(liveOutcome.data.genRows) && liveOutcome.data.genRows.length > 0) {
+      res.json({
+        success: true,
+        source: 'sheets_v4_live',
+        spreadsheetId,
+        valueRanges: [
+          { values: liveOutcome.data.genRows },
+          { values: liveOutcome.data.engRows || [] },
+          { values: liveOutcome.data.visRows || [] },
+          { values: liveOutcome.data.pdRows || [] }
+        ]
+      });
+      return;
+    }
+
+    // 2. Fallback to GViz CSV export when no Sheets API token or Service Account is available
     const [genRows, engRows, visRows, pdRows] = await Promise.all([
       fetchSheetCsvTab(spreadsheetId, ['General Information', 'General', 'Sheet1']),
       fetchSheetCsvTab(spreadsheetId, ['Engineering Information', 'Engineering', 'Sheet2']),
@@ -2409,6 +3499,7 @@ app.get('/api/sheets/data', async (req, res) => {
 
     res.json({
       success: true,
+      source: 'gviz_csv_fallback',
       spreadsheetId,
       valueRanges: [
         { values: genRows },

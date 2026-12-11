@@ -1,5 +1,5 @@
 import { CableAsset, PDDiagnosticInformation } from '../types';
-import { parseTimestampMs } from './dateUtils';
+import { getBangkokTimestamp, getTimestampMinuteKey, parseTimestampMs } from './dateUtils';
 
 export interface DiagnosticTimelinePoint {
   index: number;
@@ -194,13 +194,25 @@ export function buildDiagnosticTimeline(
     rawRecords.push(selectedAsset);
   }
 
-  // Merge extra pdDiagnosticsHistory rows that aren't already represented by timestamp
-  const knownTsKeys = new Set(rawRecords.map((r, i) => normalizeTsKey(r.timestamp, i)));
+  // Merge extra pdDiagnosticsHistory rows that aren't already represented by timestamp or minute-key + number
+  const knownTsKeys = new Set<string>();
+  const knownMinKeys = new Set<string>();
+  const knownNumbers = new Set<number>();
+  rawRecords.forEach((r, i) => {
+    knownTsKeys.add(normalizeTsKey(r.timestamp ? getBangkokTimestamp(r.timestamp) : '', i));
+    const mk = r.timestamp ? getTimestampMinuteKey(r.timestamp) : '';
+    if (mk) knownMinKeys.add(mk);
+    if (r.number !== undefined && !isNaN(Number(r.number))) knownNumbers.add(Number(r.number));
+  });
   const extraPdList = baseAsset?.pdDiagnosticsHistory || [];
   extraPdList.forEach((pd, idx) => {
-    const tsKey = normalizeTsKey(pd.timestamp, idx);
-    if (pd.timestamp && !knownTsKeys.has(tsKey)) {
+    const normTs = pd.timestamp ? getBangkokTimestamp(pd.timestamp) : '';
+    const tsKey = normalizeTsKey(normTs, idx);
+    const minKey = pd.timestamp ? getTimestampMinuteKey(pd.timestamp) : '';
+    const hasNumMatch = pd.number !== undefined && knownNumbers.has(Number(pd.number));
+    if (pd.timestamp && !knownTsKeys.has(tsKey) && !(minKey && knownMinKeys.has(minKey)) && !hasNumMatch) {
       knownTsKeys.add(tsKey);
+      if (minKey) knownMinKeys.add(minKey);
       rawRecords.push({
         ...baseAsset,
         ...(pd as Partial<CableAsset>),
@@ -209,7 +221,7 @@ export function buildDiagnosticTimeline(
         pdResult: baseAsset.pdResult,
         tanDelta: baseAsset.tanDelta,
         number: pd.number ?? baseAsset.number,
-        timestamp: pd.timestamp,
+        timestamp: normTs || pd.timestamp,
         operatorName: pd.operatorName || baseAsset.operatorName,
         pdDiagnostics: pd
       });
@@ -223,11 +235,12 @@ export function buildDiagnosticTimeline(
     return (Number(a.number) || 0) - (Number(b.number) || 0);
   });
 
-  // Deduplicate exact identical timestamp+number entries while preserving distinct same-day submissions
+  // Deduplicate identical submission entries while preserving distinct same-day submissions
   const deduped: CableAsset[] = [];
   const seenKeys = new Set<string>();
   sorted.forEach((rec, i) => {
-    const key = `${normalizeTsKey(rec.timestamp, i)}::${rec.onlinePrpdAmplitude ?? rec.pdDiagnostics?.onlinePrpdAmplitude ?? ''}::${rec.loadCurrent ?? ''}`;
+    const minKey = rec.timestamp ? getTimestampMinuteKey(rec.timestamp) : '';
+    const key = `${minKey || normalizeTsKey(rec.timestamp, i)}::${rec.number ?? ''}::${rec.onlinePrpdAmplitude ?? rec.pdDiagnostics?.onlinePrpdAmplitude ?? ''}::${rec.loadCurrent ?? ''}`;
     if (!seenKeys.has(key)) {
       seenKeys.add(key);
       deduped.push(rec);

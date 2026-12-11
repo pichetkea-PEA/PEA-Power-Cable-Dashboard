@@ -4,7 +4,7 @@ import { getLocalIndexedDBItem, setLocalIndexedDBItem } from './localCache';
 
 export interface AssetActivityLog {
   id: string;
-  type: 'registration' | 'edit';
+  type: 'registration' | 'edit' | 'deletion';
   source?: 'registration_suite' | 'asset_record' | 'batch_import' | 'manual' | string;
   equipmentId: string;
   equipmentType: string;

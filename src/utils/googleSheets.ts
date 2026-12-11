@@ -1,7 +1,7 @@
 import { CableAsset, GeneralInformation, EngineeringInformation, VisualInformation, PDDiagnosticInformation, EquipmentType, LocationType, PDResultType, TanDeltaResult } from '../types';
 import { calculateHealth, generateEquipmentId, getEquipmentConditionPrefix, getCityAbbreviation, getLocationTypeAbbreviation, getEquipmentTypeAbbreviation2, getVoltageCode, getPea6Digits, getAreaFromCity, PEA_AREAS, PEA_AREA_NAMES, PEA_AREA_CITIES, getCityGpsCenter, parseEquipmentIdDetails, CITY_ABBREVIATION_TO_NAME, getDefaultClassForEquipmentType } from './peaData';
 import { getCentralAdminDatabaseConfig, getAllSectorSpreadsheets } from './firestore';
-import { getBangkokTimestamp } from './dateUtils';
+import { getBangkokTimestamp, getTimestampMinuteKey } from './dateUtils';
 import { getAuthHeadersForApi } from './userManagement';
 
 // Helper to resolve an effective Google access token from parameters, session/localStorage
@@ -664,10 +664,10 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
       title: `PEA Cable Asset Database${areaSuffix}`
     },
     sheets: [
-      { properties: { title: 'General Information', gridProperties: { columnCount: 40 } } },
-      { properties: { title: 'Engineering Information' } },
-      { properties: { title: 'Visual & Thermal Images' } },
-      { properties: { title: 'PD & Diagnostic Data' } }
+      { properties: { title: 'General Information', gridProperties: { columnCount: 42 } } },
+      { properties: { title: 'Engineering Information', gridProperties: { columnCount: 20 } } },
+      { properties: { title: 'Visual & Thermal Images', gridProperties: { columnCount: 10 } } },
+      { properties: { title: 'PD & Diagnostic Data', gridProperties: { frozenRowCount: 1, columnCount: 52 } } }
     ]
   };
 
@@ -744,7 +744,7 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
         ]]
       },
       {
-        range: "'PD & Diagnostic Data'!A1:AQ1",
+        range: "'PD & Diagnostic Data'!A1:AS1",
         values: [PD_DIAGNOSTIC_HEADERS]
       }
     ]
@@ -1272,6 +1272,27 @@ export async function uploadImageToDrive(
   return uploadFileToDrive(accessToken, folderId, file, hierarchy);
 }
 
+export const STANDARD_GENERAL_HEADERS = [
+  'Number', 'Timestamp', 'Name of user or admin', 'Voltage Level (kV)', 'City',
+  'Equipment type', 'Product Manufacturer', 'Country of Origin', 'Location type',
+  'Substation', 'Landmark Location', 'GPS', 'Year of registration', 'PEA Number (ID)',
+  'Equipment Number ADS', 'Account Asset Number (AA)', 'Production Month', 'Installation Date',
+  'WBS', 'Business Type', 'Cost Center', 'GISTAG', 'Class', 'Contract Number',
+  'Feeder', 'Substation ID', 'Operate ID', 'Serial Number', 'Model', 'Work Order',
+  'Size', 'Asset Value', 'Equipment ID', 'QR Document', 'Phase'
+];
+
+export const STANDARD_ENGINEERING_HEADERS = [
+  'Number', 'Timestamp', 'Name of user or admin', 'Equipment ID', 'Load current (Amps)',
+  'Sheath Current(Amps)', 'Surface Temperature (Celsius)', 'External Discharge (pC)',
+  'Online PD Result', 'Online PD amplitude (pC)', 'Insulation Resistance (GOhm)',
+  'Tan Delta Result'
+];
+
+export const STANDARD_VISUAL_HEADERS = [
+  'Number', 'Timestamp', 'Name of user or admin', 'Equipment ID', 'Visual Picture', 'Thermal image'
+];
+
 export const PD_DIAGNOSTIC_HEADERS = [
   'Number', 'Timestamp', 'Name of user or admin', 'Equipment ID', 'PEA Number (ID)',
   'Voltage Level (kV)', 'City', 'Equipment type', 'Location type', 'Substation',
@@ -1296,8 +1317,21 @@ export const PD_DIAGNOSTIC_HEADERS = [
   'TD Stage 3 SDTD (E-3)',
   'TD Delta Tip-Up (E-3)',
   'TD IEEE 400.2-2024 Criteria',
-  'Offline Individual Defects JSON'
+  'Offline Individual Defects JSON',
+  // Extended Online Measurement Columns (Columns AR to AS)
+  'Online PRPD Channel',
+  'Online PD Avg Amplitude (mV / pC)'
 ];
+
+export function getSheetColumnLetter(colIdx: number): string {
+  let temp = colIdx;
+  let letter = '';
+  while (temp >= 0) {
+    letter = String.fromCharCode((temp % 26) + 65) + letter;
+    temp = Math.floor(temp / 26) - 1;
+  }
+  return letter || 'A';
+}
 
 // Helper to format date into DD/MM/YYYY
 export function formatToDDMMYYYY(val: any): string {
@@ -1366,117 +1400,245 @@ export function normalizeHeader(h: string): string {
 }
 
 // Helper to align data object with current spreadsheet headers
-export function alignRowWithHeaders(headers: string[], data: Record<string, any>, defaultValues: any[] = []): any[] {
+export function alignRowWithHeaders(
+  headers: string[],
+  data: Record<string, any>,
+  defaultValues: any[] = [],
+  sheetType?: 'general' | 'engineering' | 'visual' | 'pd'
+): any[] {
+  const normHeaders = headers.map(normalizeHeader);
+  const hasPdMarker = normHeaders.some(
+    (n) =>
+      n.startsWith('onlineprpd') ||
+      n === 'onlinepdamplitudemvpc' ||
+      n === 'onlinepdavgamplitudemvpc' ||
+      n.startsWith('offlinepdf') ||
+      n.startsWith('offlinetest') ||
+      n.startsWith('tdstage') ||
+      n.startsWith('tdieee') ||
+      n === '3x3failurerisklevel' ||
+      n === 'diagnosticmaintenancesummary'
+  );
+  const hasEngMarker = normHeaders.some(
+    (n) =>
+      n === 'loadcurrentamps' ||
+      n === 'loadcurrent' ||
+      n === 'sheathcurrentamps' ||
+      n === 'insulationresistancegohm'
+  );
+  const hasVisMarker = normHeaders.some(
+    (n) =>
+      n === 'visualpicture' ||
+      n === 'visualpictureurl' ||
+      n === 'thermalimage' ||
+      n === 'thermalimageurl'
+  );
+  const hasGenMarker = normHeaders.some(
+    (n) =>
+      n === 'wbs' ||
+      n === 'costcenter' ||
+      n === 'gistag' ||
+      n === 'installationdate' ||
+      n === 'yearofregistration' ||
+      n === 'productmanufacturer' ||
+      n === 'phase'
+  );
+
+  const isPdSheet = sheetType === 'pd' || (!sheetType && hasPdMarker);
+  const isEngSheet = sheetType === 'engineering' || (!sheetType && !isPdSheet && hasEngMarker);
+  const isVisSheet = sheetType === 'visual' || (!sheetType && !isPdSheet && !isEngSheet && hasVisMarker);
+  const isGeneralSheet =
+    sheetType === 'general' ||
+    (!sheetType && !isPdSheet && !isEngSheet && !isVisSheet && (hasGenMarker || headers.length >= 30));
+
+  const hasVal = (v: any) => v !== undefined && v !== null && v !== '';
+
   return headers.map((header, idx) => {
-    const norm = normalizeHeader(header);
-    
-    // Standard General Information
-    if (norm === 'number' || norm === 'no' || (headers.length >= 30 && idx === 0)) return data.number ?? defaultValues[idx] ?? '';
-    if (norm === 'timestamp' || norm === 'date' || norm === 'time' || (headers.length >= 30 && idx === 1)) {
+    const norm = normHeaders[idx] || normalizeHeader(header);
+
+    // 1. Common Identity & Metadata Header Names (all tabs)
+    if (norm === 'number' || norm === 'no' || idx === 0) return data.number ?? defaultValues[idx] ?? '';
+    if (norm === 'timestamp' || norm === 'date' || norm === 'time' || idx === 1) {
       const rawTs = data.timestamp ?? defaultValues[idx] ?? '';
       return rawTs ? getBangkokTimestamp(rawTs) : getBangkokTimestamp();
     }
-    if (norm === 'nameofuseroradmin' || norm === 'operatorname' || norm === 'operator' || (headers.length >= 30 && idx === 2)) return data.operatorName ?? defaultValues[idx] ?? '';
-    if (norm === 'voltagelevelkv' || norm === 'voltagelevel' || norm === 'voltage' || (headers.length >= 30 && idx === 3)) return data.voltageLevel ?? defaultValues[idx] ?? '';
-    if (norm === 'city' || norm === 'province' || (headers.length >= 30 && idx === 4)) return data.city ?? defaultValues[idx] ?? '';
-    if (norm === 'equipmenttype' || (headers.length >= 30 && idx === 5)) return data.equipmentType ?? defaultValues[idx] ?? '';
-    if (norm === 'productmanufacturer' || norm === 'manufacturer' || norm === 'brand' || (headers.length >= 30 && idx === 6)) return data.manufacturer ?? defaultValues[idx] ?? '';
-    if (norm === 'countryoforigin' || norm === 'country' || (headers.length >= 30 && idx === 7)) return data.country ?? defaultValues[idx] ?? '';
-    if (norm === 'locationtype' || (headers.length >= 30 && idx === 8)) return data.locationType ?? defaultValues[idx] ?? '';
-    if (norm === 'substation' || norm === 'substationname' || (headers.length >= 30 && idx === 9)) return data.substationName ?? defaultValues[idx] ?? '';
-    if (norm === 'landmarklocation' || norm === 'landmark' || (headers.length >= 30 && idx === 10)) return data.landmark ?? defaultValues[idx] ?? '';
-    if (norm === 'gps' || norm === 'coordinates' || (headers.length >= 30 && idx === 11)) {
+    if (norm === 'nameofuseroradmin' || norm === 'operatorname' || norm === 'operator' || idx === 2) {
+      return data.operatorName ?? defaultValues[idx] ?? '';
+    }
+
+    // 2. Tab 4: PD & Diagnostic Data (Columns D to AS, indices 3 to 44)
+    if (isPdSheet) {
+      if (norm === 'equipmentid' || idx === 3) return data.equipmentId ?? defaultValues[idx] ?? '';
+      if (norm === 'peanumberid' || norm === 'peanumber' || idx === 4) return data.peaNumber ?? defaultValues[idx] ?? '';
+      if (norm === 'voltagelevelkv' || norm === 'voltagelevel' || norm === 'voltage' || idx === 5) return data.voltageLevel ?? defaultValues[idx] ?? '';
+      if (norm === 'city' || norm === 'province' || idx === 6) return data.city ?? defaultValues[idx] ?? '';
+      if (norm === 'equipmenttype' || idx === 7) return data.equipmentType ?? defaultValues[idx] ?? '';
+      if (norm === 'locationtype' || idx === 8) return data.locationType ?? defaultValues[idx] ?? '';
+      if (norm === 'substation' || norm === 'substationname' || idx === 9) return data.substation ?? data.substationName ?? defaultValues[idx] ?? '';
+
+      if (norm === 'onlineprpdpictururl' || norm === 'onlineprpdpictureurl' || norm === 'onlineprpdimageurl' || idx === 10) {
+        return sanitizeCellForSheets(data.onlinePrpdImageUrl ?? defaultValues[idx] ?? '');
+      }
+      if (norm === 'onlineprpdphase' || idx === 11) return data.onlinePrpdPhase ?? defaultValues[idx] ?? '';
+      if (norm === 'onlinepdamplitudemvpc' || norm === 'onlinepdamplitude' || idx === 12) {
+        if (hasVal(data.onlinePrpdAmplitude)) return data.onlinePrpdAmplitude;
+        if (hasVal(data.onlinePrpdPeakCharge)) return data.onlinePrpdPeakCharge;
+        return defaultValues[idx] ?? '';
+      }
+      if (norm === 'onlinepdpulseratepps' || norm === 'onlinepdrepetitionrate' || norm === 'onlinepdpulserate' || idx === 13) {
+        if (hasVal(data.onlinePrpdRepetitionRate)) return data.onlinePrpdRepetitionRate;
+        if (hasVal(data.onlinePrpdPulseRate)) return data.onlinePrpdPulseRate;
+        return defaultValues[idx] ?? '';
+      }
+      if (norm === 'onlinepdphaserange' || idx === 14) return data.onlinePrpdPhaseRange ?? defaultValues[idx] ?? '';
+      if (norm === 'onlinepddefectclassification' || norm === 'onlinepddefecttype' || idx === 15) return data.onlinePrpdDefectType ?? defaultValues[idx] ?? '';
+      if (norm === 'onlinepdseverity' || idx === 16) return data.onlinePrpdSeverity ?? defaultValues[idx] ?? '';
+
+      if (norm === 'offlinepdfreporturl' || norm === 'offlinetestresultpdfreporturl' || norm === 'offlinereporturl' || norm === 'offlinepdfurl' || idx === 17) {
+        return sanitizeCellForSheets(data.offlinePdfReportUrl ?? data.offlinePdfUrl ?? defaultValues[idx] ?? '');
+      }
+      if (norm === 'offlinepdfreportname' || norm === 'offlinereportname' || norm === 'offlinepdfname' || idx === 18) {
+        return data.offlinePdfReportName ?? data.offlinePdfName ?? defaultValues[idx] ?? '';
+      }
+      if (norm === 'offlinetestvoltagekv' || norm === 'offlinetestvoltage' || idx === 19) return data.offlineTestVoltage ?? defaultValues[idx] ?? '';
+      if (norm === 'offlinemaxdischargeqmaxnc' || norm === 'offlinemaxdischarge' || norm === 'offlinemaxapparentcharge' || idx === 20) {
+        if (hasVal(data.offlineMaxDischarge)) return data.offlineMaxDischarge;
+        if (hasVal(data.offlineMaxApparentCharge)) return data.offlineMaxApparentCharge;
+        return defaultValues[idx] ?? '';
+      }
+      if (norm === 'offlinetdrdefectlocationm' || norm === 'offlinedefectlocation' || idx === 21) return data.offlineDefectLocation ?? defaultValues[idx] ?? '';
+      if (norm === 'offlineinceptionvoltagekv' || norm === 'offlineinceptionvoltage' || idx === 22) {
+        return hasVal(data.offlineInceptionVoltage) ? data.offlineInceptionVoltage : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'offlinedefectclassification' || norm === 'offlinedefecttype' || idx === 23) {
+        return data.offlineDefectClassification ?? data.offlineDefectType ?? defaultValues[idx] ?? '';
+      }
+      if (norm === 'offlineieee4002status' || norm === 'offlineieeeverdict' || norm === 'offlineieeestatus' || idx === 24) {
+        return data.offlineIeeeVerdict ?? data.offlineIeeeStatus ?? defaultValues[idx] ?? '';
+      }
+      if (norm === '3x3failurerisklevel' || norm === 'offlinerisklevel' || norm === 'risklevel' || norm === 'offlineriskmatrixlevel' || idx === 25) {
+        return data.offlineRiskLevel ?? data.offlineRiskMatrixLevel ?? defaultValues[idx] ?? '';
+      }
+      if (norm === 'diagnosticmaintenancesummary' || norm === 'diagnosticsummary' || norm === 'summaryanalysis' || idx === 26) {
+        return sanitizeCellForSheets(data.diagnosticSummary ?? data.summaryAnalysis ?? data.diagnosticNotes ?? defaultValues[idx] ?? '');
+      }
+
+      // Extended Offline Measurement Columns (AB to AQ, indices 27 to 42)
+      if (norm === 'offlinetestdate' || idx === 27) return data.offlineTestDate ?? defaultValues[idx] ?? '';
+      if (norm === 'offlinecablelengthm' || norm === 'offlinecablelength' || idx === 28) {
+        return hasVal(data.offlineCableLengthM) ? data.offlineCableLengthM : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'offlinecabletopologyjson' || norm === 'offlinetopologyjson' || idx === 29) {
+        return sanitizeCellForSheets(data.offlineTopologyJson ?? (data.offlineTopology ? JSON.stringify(data.offlineTopology) : (defaultValues[idx] ?? '')));
+      }
+      if (norm === 'offlinenumberofdefects' || norm === 'offlinedefectcount' || idx === 30) {
+        return hasVal(data.offlineNumberOfDefects) ? data.offlineNumberOfDefects : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage1voltage05u0kv' || norm === 'tdstage1voltagekv' || idx === 31) {
+        return hasVal(data.tdStage1VoltageKv) ? data.tdStage1VoltageKv : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage1meane3' || norm === 'tdstage1mean' || idx === 32) {
+        return hasVal(data.tdStage1Mean) ? data.tdStage1Mean : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage1sdtde3' || norm === 'tdstage1sdtd' || idx === 33) {
+        return hasVal(data.tdStage1Sdtd) ? data.tdStage1Sdtd : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage2voltage10u0kv' || norm === 'tdstage2voltagekv' || idx === 34) {
+        return hasVal(data.tdStage2VoltageKv) ? data.tdStage2VoltageKv : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage2meane3' || norm === 'tdstage2mean' || idx === 35) {
+        return hasVal(data.tdStage2Mean) ? data.tdStage2Mean : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage2sdtde3' || norm === 'tdstage2sdtd' || idx === 36) {
+        return hasVal(data.tdStage2Sdtd) ? data.tdStage2Sdtd : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage3voltage15u0kv' || norm === 'tdstage3voltagekv' || idx === 37) {
+        return hasVal(data.tdStage3VoltageKv) ? data.tdStage3VoltageKv : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage3meane3' || norm === 'tdstage3mean' || idx === 38) {
+        return hasVal(data.tdStage3Mean) ? data.tdStage3Mean : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdstage3sdtde3' || norm === 'tdstage3sdtd' || idx === 39) {
+        return hasVal(data.tdStage3Sdtd) ? data.tdStage3Sdtd : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tddeltatipupe3' || norm === 'tddeltatipup' || idx === 40) {
+        return hasVal(data.tdDeltaTipUp) ? data.tdDeltaTipUp : (defaultValues[idx] ?? '');
+      }
+      if (norm === 'tdieee40022024criteria' || norm === 'tdieee4002criteria' || idx === 41) {
+        return data.tdIeee4002Criteria ?? defaultValues[idx] ?? '';
+      }
+      if (norm === 'offlineindividualdefectsjson' || norm === 'offlinedefectsjson' || idx === 42) {
+        return sanitizeCellForSheets(data.offlineIndividualDefectsJson ?? (data.offlineIndividualDefects ? JSON.stringify(data.offlineIndividualDefects) : (defaultValues[idx] ?? '')));
+      }
+      // Extended Online Measurement Columns (AR to AS, indices 43 to 44)
+      if (norm === 'onlineprpdchannel' || norm === 'onlinepdchannel' || idx === 43) {
+        return data.onlinePrpdChannel ?? defaultValues[idx] ?? '';
+      }
+      if (norm === 'onlinepdavgamplitudemvpc' || norm === 'onlinepdavgamplitude' || norm === 'onlineprpdavgamplitude' || idx === 44) {
+        return hasVal(data.onlinePrpdAvgAmplitude) ? data.onlinePrpdAvgAmplitude : (defaultValues[idx] ?? '');
+      }
+    }
+
+    // 3. Tab 1: Standard General Information (guarded by isGeneralSheet for positional fallbacks!)
+    if (norm === 'voltagelevelkv' || norm === 'voltagelevel' || norm === 'voltage' || (isGeneralSheet && idx === 3)) return data.voltageLevel ?? defaultValues[idx] ?? '';
+    if (norm === 'city' || norm === 'province' || (isGeneralSheet && idx === 4)) return data.city ?? defaultValues[idx] ?? '';
+    if (norm === 'equipmenttype' || (isGeneralSheet && idx === 5)) return data.equipmentType ?? defaultValues[idx] ?? '';
+    if (norm === 'productmanufacturer' || norm === 'manufacturer' || norm === 'brand' || (isGeneralSheet && idx === 6)) return data.manufacturer ?? defaultValues[idx] ?? '';
+    if (norm === 'countryoforigin' || norm === 'country' || (isGeneralSheet && idx === 7)) return data.country ?? defaultValues[idx] ?? '';
+    if (norm === 'locationtype' || (isGeneralSheet && idx === 8)) return data.locationType ?? defaultValues[idx] ?? '';
+    if (norm === 'substation' || norm === 'substationname' || (isGeneralSheet && idx === 9)) return data.substationName ?? data.substation ?? defaultValues[idx] ?? '';
+    if (norm === 'landmarklocation' || norm === 'landmark' || (isGeneralSheet && idx === 10)) return data.landmark ?? defaultValues[idx] ?? '';
+    if (norm === 'gps' || norm === 'coordinates' || (isGeneralSheet && idx === 11)) {
       if (data.gps) {
         if (typeof data.gps === 'string') return data.gps;
         return `${data.gps.lat}, ${data.gps.lng}`;
       }
       return defaultValues[idx] ?? '';
     }
-    if (norm === 'yearofregistration' || norm === 'registrationyear' || (headers.length >= 30 && idx === 12)) return data.yearOfRegistration ?? defaultValues[idx] ?? '';
-    if (norm === 'peanumberid' || norm === 'peanumber' || (headers.length >= 30 && idx === 13)) return data.peaNumber ?? defaultValues[idx] ?? '';
-    if (norm === 'equipmentnumberads' || norm === 'assetnumber' || (headers.length >= 30 && idx === 14)) return data.assetNumber ?? defaultValues[idx] ?? '';
-    if (norm === 'accountassetnumberaa' || norm === 'adsnumber' || norm === 'aanumber' || (headers.length >= 30 && idx === 15)) return data.adsNumber ?? defaultValues[idx] ?? '';
-    if (norm === 'productionmonth' || (headers.length >= 30 && idx === 16)) return data.productionMonth ?? defaultValues[idx] ?? '';
-    if (norm === 'installationdate' || (headers.length >= 30 && idx === 17)) return (data.installationDate ? formatToDDMMYYYY(data.installationDate) : (defaultValues[idx] ?? ''));
-    if (norm === 'wbs' || norm === 'wbscode' || (headers.length >= 30 && idx === 18)) return data.wbs ?? defaultValues[idx] ?? '';
-    if (norm === 'businesstype' || (headers.length >= 30 && idx === 19)) return data.businessType ?? defaultValues[idx] ?? '';
-    if (norm === 'costcenter' || (headers.length >= 30 && idx === 20)) return data.costCenter ?? defaultValues[idx] ?? '';
-    if (norm === 'gistag' || (headers.length >= 30 && idx === 21)) return data.gistag ?? defaultValues[idx] ?? '';
-    if (norm === 'class' || (headers.length >= 30 && idx === 22)) {
+    if (norm === 'yearofregistration' || norm === 'registrationyear' || (isGeneralSheet && idx === 12)) return data.yearOfRegistration ?? defaultValues[idx] ?? '';
+    if (norm === 'peanumberid' || norm === 'peanumber' || (isGeneralSheet && idx === 13)) return data.peaNumber ?? defaultValues[idx] ?? '';
+    if (norm === 'equipmentnumberads' || norm === 'assetnumber' || (isGeneralSheet && idx === 14)) return data.assetNumber ?? defaultValues[idx] ?? '';
+    if (norm === 'accountassetnumberaa' || norm === 'adsnumber' || norm === 'aanumber' || (isGeneralSheet && idx === 15)) return data.adsNumber ?? defaultValues[idx] ?? '';
+    if (norm === 'productionmonth' || (isGeneralSheet && idx === 16)) return data.productionMonth ?? defaultValues[idx] ?? '';
+    if (norm === 'installationdate' || (isGeneralSheet && idx === 17)) return (data.installationDate ? formatToDDMMYYYY(data.installationDate) : (defaultValues[idx] ?? ''));
+    if (norm === 'wbs' || norm === 'wbscode' || (isGeneralSheet && idx === 18)) return data.wbs ?? defaultValues[idx] ?? '';
+    if (norm === 'businesstype' || (isGeneralSheet && idx === 19)) return data.businessType ?? defaultValues[idx] ?? '';
+    if (norm === 'costcenter' || (isGeneralSheet && idx === 20)) return data.costCenter ?? defaultValues[idx] ?? '';
+    if (norm === 'gistag' || (isGeneralSheet && idx === 21)) return data.gistag ?? defaultValues[idx] ?? '';
+    if (norm === 'class' || (isGeneralSheet && idx === 22)) {
       let val = data.class ?? defaultValues[idx] ?? '';
       if (val === 'Z_RU' || !val) {
         val = getDefaultClassForEquipmentType(data.equipmentType || '');
       }
       return val;
     }
-    if (norm === 'contractnumber' || (headers.length >= 30 && idx === 23)) return data.contractNumber ?? defaultValues[idx] ?? '';
-    if (norm === 'feeder' || (headers.length >= 30 && idx === 24)) return data.feeder ?? defaultValues[idx] ?? '';
-    if (norm === 'substationid' || (headers.length >= 30 && idx === 25)) return data.substationId ?? defaultValues[idx] ?? '';
-    if (norm === 'operateid' || (headers.length >= 30 && idx === 26)) return data.operateId ?? defaultValues[idx] ?? '';
-    if (norm === 'serialnumber' || (headers.length >= 30 && idx === 27)) return data.serialNumber ?? defaultValues[idx] ?? '';
-    if (norm === 'model' || (headers.length >= 30 && idx === 28)) return data.model ?? defaultValues[idx] ?? '';
-    if (norm === 'workorder' || (headers.length >= 30 && idx === 29)) return data.workOrder ?? defaultValues[idx] ?? '';
-    if (norm === 'size' || (headers.length >= 30 && idx === 30)) return data.size ?? defaultValues[idx] ?? '';
-    if (norm === 'assetvalue' || norm === 'value' || (headers.length >= 30 && idx === 31)) return data.assetValue ?? defaultValues[idx] ?? '';
-    if (norm === 'equipmentid' || (headers.length >= 30 && idx === 32)) return data.equipmentId ?? defaultValues[idx] ?? '';
-    if (norm === 'qrdocument' || norm === 'qrdocumenturl' || norm === 'qrdocumentlink' || (headers.length >= 30 && idx === 33)) return data.qrDocument ?? defaultValues[idx] ?? '';
-    if (norm === 'phase' || (headers.length >= 30 && idx === 34)) return data.phase ?? defaultValues[idx] ?? '';
-    
-    // Standard Engineering Information
-    if (norm === 'loadcurrentamps' || norm === 'loadcurrent') return data.loadCurrent ?? defaultValues[idx] ?? '';
-    if (norm === 'sheathcurrentamps' || norm === 'sheathcurrent') return data.sheathCurrent ?? defaultValues[idx] ?? '';
-    if (norm === 'surfacetemperaturecelsius' || norm === 'surfacetemperature') return data.surfaceTemperature ?? defaultValues[idx] ?? '';
-    if (norm === 'externaldischargepc' || norm === 'externaldischarge') return data.externalDischarge ?? defaultValues[idx] ?? '';
-    if (norm === 'onlinepdresult' || norm === 'pdresult') return data.pdResult ?? defaultValues[idx] ?? '';
-    if (norm === 'onlinepdamplitudepc' || norm === 'onlinepdamplitude') return data.onlinePdAmplitude ?? defaultValues[idx] ?? '';
-    if (norm === 'insulationresistancegohm' || norm === 'insulationresistance') return data.insulationResistance ?? defaultValues[idx] ?? '';
-    if (norm === 'tandeltaresult' || norm === 'tandelta') return data.tanDelta ?? defaultValues[idx] ?? '';
+    if (norm === 'contractnumber' || (isGeneralSheet && idx === 23)) return data.contractNumber ?? defaultValues[idx] ?? '';
+    if (norm === 'feeder' || (isGeneralSheet && idx === 24)) return data.feeder ?? defaultValues[idx] ?? '';
+    if (norm === 'substationid' || (isGeneralSheet && idx === 25)) return data.substationId ?? defaultValues[idx] ?? '';
+    if (norm === 'operateid' || (isGeneralSheet && idx === 26)) return data.operateId ?? defaultValues[idx] ?? '';
+    if (norm === 'serialnumber' || (isGeneralSheet && idx === 27)) return data.serialNumber ?? defaultValues[idx] ?? '';
+    if (norm === 'model' || (isGeneralSheet && idx === 28)) return data.model ?? defaultValues[idx] ?? '';
+    if (norm === 'workorder' || (isGeneralSheet && idx === 29)) return data.workOrder ?? defaultValues[idx] ?? '';
+    if (norm === 'size' || (isGeneralSheet && idx === 30)) return data.size ?? defaultValues[idx] ?? '';
+    if (norm === 'assetvalue' || norm === 'value' || (isGeneralSheet && idx === 31)) return data.assetValue ?? defaultValues[idx] ?? '';
+    if (norm === 'equipmentid' || (isGeneralSheet && idx === 32) || ((isEngSheet || isVisSheet) && idx === 3)) return data.equipmentId ?? defaultValues[idx] ?? '';
+    if (norm === 'qrdocument' || norm === 'qrdocumenturl' || norm === 'qrdocumentlink' || (isGeneralSheet && idx === 33)) return data.qrDocument ?? defaultValues[idx] ?? '';
+    if (norm === 'phase' || (isGeneralSheet && idx === 34)) return data.phase ?? defaultValues[idx] ?? '';
+
+    // 4. Tab 2: Standard Engineering Information
+    if (norm === 'loadcurrentamps' || norm === 'loadcurrent' || (isEngSheet && idx === 4)) return data.loadCurrent ?? defaultValues[idx] ?? '';
+    if (norm === 'sheathcurrentamps' || norm === 'sheathcurrent' || (isEngSheet && idx === 5)) return data.sheathCurrent ?? defaultValues[idx] ?? '';
+    if (norm === 'surfacetemperaturecelsius' || norm === 'surfacetemperature' || (isEngSheet && idx === 6)) return data.surfaceTemperature ?? defaultValues[idx] ?? '';
+    if (norm === 'externaldischargepc' || norm === 'externaldischarge' || (isEngSheet && idx === 7)) return data.externalDischarge ?? defaultValues[idx] ?? '';
+    if (norm === 'onlinepdresult' || norm === 'pdresult' || (isEngSheet && idx === 8)) return data.pdResult ?? defaultValues[idx] ?? '';
+    if (norm === 'onlinepdamplitudepc' || norm === 'onlinepdamplitude' || (isEngSheet && idx === 9)) return data.onlinePdAmplitude ?? defaultValues[idx] ?? '';
+    if (norm === 'insulationresistancegohm' || norm === 'insulationresistance' || (isEngSheet && idx === 10)) return data.insulationResistance ?? defaultValues[idx] ?? '';
+    if (norm === 'tandeltaresult' || norm === 'tandelta' || (isEngSheet && idx === 11)) return data.tanDelta ?? defaultValues[idx] ?? '';
     if (norm === 'tandeltaamplitude') return '';
 
-    // Online PRPD & Offline PD Diagnostics (Tab 4 Columns K to AQ)
-    if (norm === 'peanumberid' || norm === 'peanumber') return data.peaNumber ?? defaultValues[idx] ?? '';
-    if (norm === 'voltagelevelkv' || norm === 'voltagelevel') return data.voltageLevel ?? defaultValues[idx] ?? '';
-    if (norm === 'city') return data.city ?? defaultValues[idx] ?? '';
-    if (norm === 'equipmenttype') return data.equipmentType ?? defaultValues[idx] ?? '';
-    if (norm === 'locationtype') return data.locationType ?? defaultValues[idx] ?? '';
-    if (norm === 'substation' || norm === 'substationname') return data.substation ?? data.substationName ?? defaultValues[idx] ?? '';
-
-    if (norm === 'onlineprpdpictururl' || norm === 'onlineprpdpictureurl' || norm === 'onlineprpdimageurl') return sanitizeCellForSheets(data.onlinePrpdImageUrl ?? defaultValues[idx] ?? '');
-    if (norm === 'onlineprpdphase') return data.onlinePrpdPhase ?? defaultValues[idx] ?? '';
-    if (norm === 'onlinepdamplitudemvpc' || norm === 'onlinepdamplitude') return (data.onlinePrpdAmplitude !== undefined && data.onlinePrpdAmplitude !== null) ? data.onlinePrpdAmplitude : (data.onlinePrpdPeakCharge ?? defaultValues[idx] ?? '');
-    if (norm === 'onlinepdpulseratepps' || norm === 'onlinepdrepetitionrate' || norm === 'onlinepdpulserate') return (data.onlinePrpdRepetitionRate !== undefined && data.onlinePrpdRepetitionRate !== null) ? data.onlinePrpdRepetitionRate : (data.onlinePrpdPulseRate ?? defaultValues[idx] ?? '');
-    if (norm === 'onlinepdphaserange') return data.onlinePrpdPhaseRange ?? defaultValues[idx] ?? '';
-    if (norm === 'onlinepddefectclassification' || norm === 'onlinepddefecttype') return data.onlinePrpdDefectType ?? defaultValues[idx] ?? '';
-    if (norm === 'onlinepdseverity') return data.onlinePrpdSeverity ?? defaultValues[idx] ?? '';
-
-    if (norm === 'offlinepdfreporturl' || norm === 'offlinetestresultpdfreporturl' || norm === 'offlinereporturl' || norm === 'offlinepdfurl') return sanitizeCellForSheets(data.offlinePdfReportUrl ?? data.offlinePdfUrl ?? defaultValues[idx] ?? '');
-    if (norm === 'offlinepdfreportname' || norm === 'offlinereportname' || norm === 'offlinepdfname') return data.offlinePdfReportName ?? data.offlinePdfName ?? defaultValues[idx] ?? '';
-    if (norm === 'offlinetestvoltagekv' || norm === 'offlinetestvoltage') return data.offlineTestVoltage ?? defaultValues[idx] ?? '';
-    if (norm === 'offlinemaxdischargeqmaxnc' || norm === 'offlinemaxdischarge' || norm === 'offlinemaxapparentcharge') return (data.offlineMaxDischarge !== undefined && data.offlineMaxDischarge !== null) ? data.offlineMaxDischarge : (data.offlineMaxApparentCharge ?? defaultValues[idx] ?? '');
-    if (norm === 'offlinetdrdefectlocationm' || norm === 'offlinedefectlocation') return data.offlineDefectLocation ?? defaultValues[idx] ?? '';
-    if (norm === 'offlineinceptionvoltagekv' || norm === 'offlineinceptionvoltage') return (data.offlineInceptionVoltage !== undefined && data.offlineInceptionVoltage !== null) ? data.offlineInceptionVoltage : (defaultValues[idx] ?? '');
-    if (norm === 'offlinedefectclassification' || norm === 'offlinedefecttype') return data.offlineDefectClassification ?? data.offlineDefectType ?? defaultValues[idx] ?? '';
-    if (norm === 'offlineieee4002status' || norm === 'offlineieeeverdict' || norm === 'offlineieeestatus') return data.offlineIeeeVerdict ?? data.offlineIeeeStatus ?? defaultValues[idx] ?? '';
-    if (norm === '3x3failurerisklevel' || norm === 'offlinerisklevel' || norm === 'risklevel' || norm === 'offlineriskmatrixlevel') return data.offlineRiskLevel ?? data.offlineRiskMatrixLevel ?? defaultValues[idx] ?? '';
-    if (norm === 'diagnosticmaintenancesummary' || norm === 'diagnosticsummary' || norm === 'summaryanalysis') return sanitizeCellForSheets(data.diagnosticSummary ?? data.summaryAnalysis ?? data.diagnosticNotes ?? defaultValues[idx] ?? '');
-
-    // Extended Offline Measurement Columns (AB to AQ)
-    if (norm === 'offlinetestdate') return data.offlineTestDate ?? defaultValues[idx] ?? '';
-    if (norm === 'offlinecablelengthm' || norm === 'offlinecablelength') return (data.offlineCableLengthM !== undefined && data.offlineCableLengthM !== null) ? data.offlineCableLengthM : (defaultValues[idx] ?? '');
-    if (norm === 'offlinecabletopologyjson' || norm === 'offlinetopologyjson') return sanitizeCellForSheets(data.offlineTopologyJson ?? (data.offlineTopology ? JSON.stringify(data.offlineTopology) : (defaultValues[idx] ?? '')));
-    if (norm === 'offlinenumberofdefects' || norm === 'offlinedefectcount') return (data.offlineNumberOfDefects !== undefined && data.offlineNumberOfDefects !== null) ? data.offlineNumberOfDefects : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage1voltage05u0kv' || norm === 'tdstage1voltagekv') return (data.tdStage1VoltageKv !== undefined && data.tdStage1VoltageKv !== null) ? data.tdStage1VoltageKv : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage1meane3' || norm === 'tdstage1mean') return (data.tdStage1Mean !== undefined && data.tdStage1Mean !== null) ? data.tdStage1Mean : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage1sdtde3' || norm === 'tdstage1sdtd') return (data.tdStage1Sdtd !== undefined && data.tdStage1Sdtd !== null) ? data.tdStage1Sdtd : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage2voltage10u0kv' || norm === 'tdstage2voltagekv') return (data.tdStage2VoltageKv !== undefined && data.tdStage2VoltageKv !== null) ? data.tdStage2VoltageKv : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage2meane3' || norm === 'tdstage2mean') return (data.tdStage2Mean !== undefined && data.tdStage2Mean !== null) ? data.tdStage2Mean : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage2sdtde3' || norm === 'tdstage2sdtd') return (data.tdStage2Sdtd !== undefined && data.tdStage2Sdtd !== null) ? data.tdStage2Sdtd : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage3voltage15u0kv' || norm === 'tdstage3voltagekv') return (data.tdStage3VoltageKv !== undefined && data.tdStage3VoltageKv !== null) ? data.tdStage3VoltageKv : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage3meane3' || norm === 'tdstage3mean') return (data.tdStage3Mean !== undefined && data.tdStage3Mean !== null) ? data.tdStage3Mean : (defaultValues[idx] ?? '');
-    if (norm === 'tdstage3sdtde3' || norm === 'tdstage3sdtd') return (data.tdStage3Sdtd !== undefined && data.tdStage3Sdtd !== null) ? data.tdStage3Sdtd : (defaultValues[idx] ?? '');
-    if (norm === 'tddeltatipupe3' || norm === 'tddeltatipup') return (data.tdDeltaTipUp !== undefined && data.tdDeltaTipUp !== null) ? data.tdDeltaTipUp : (defaultValues[idx] ?? '');
-    if (norm === 'tdieee40022024criteria' || norm === 'tdieee4002criteria') return data.tdIeee4002Criteria ?? defaultValues[idx] ?? '';
-    if (norm === 'offlineindividualdefectsjson' || norm === 'offlinedefectsjson') return sanitizeCellForSheets(data.offlineIndividualDefectsJson ?? (data.offlineIndividualDefects ? JSON.stringify(data.offlineIndividualDefects) : (defaultValues[idx] ?? '')));
+    // 5. Tab 3: Visual & Thermal Images
+    if (norm === 'visualpicture' || norm === 'visualpictureurl' || (isVisSheet && idx === 4)) return sanitizeCellForSheets(data.visualPictureUrl ?? defaultValues[idx] ?? '');
+    if (norm === 'thermalimage' || norm === 'thermalimageurl' || (isVisSheet && idx === 5)) return sanitizeCellForSheets(data.thermalImageUrl ?? defaultValues[idx] ?? '');
 
     // Custom properties / newly added columns
     if (data.customFields && data.customFields[header]) return sanitizeCellForSheets(data.customFields[header]);
@@ -1656,7 +1818,7 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
   // Fallback to backend Sheets proxy when accessToken is null or direct API failed
   if (genRows.length === 0) {
     try {
-      const proxyRes = await fetch(`/api/sheets/data?spreadsheetId=${encodeURIComponent(spreadsheetId)}`);
+      const proxyRes = await fetch(`/api/sheets/data?spreadsheetId=${encodeURIComponent(spreadsheetId)}&_t=${Date.now()}`);
       if (proxyRes.ok) {
         const proxyData = await proxyRes.json();
         if (proxyData.valueRanges && Array.isArray(proxyData.valueRanges)) {
@@ -1976,9 +2138,11 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       tanDeltaAmplitude,
       customFields
     };
+    const engKey = eqId.trim().toLowerCase();
     engineerings[eqId] = engRecord;
-    if (!engineeringsHistory[eqId]) engineeringsHistory[eqId] = [];
-    engineeringsHistory[eqId].push(engRecord);
+    engineerings[engKey] = engRecord;
+    if (!engineeringsHistory[engKey]) engineeringsHistory[engKey] = [];
+    engineeringsHistory[engKey].push(engRecord);
   });
 
   // Parse Page 3: Visual & Thermal Images (Dynamic & Header-driven)
@@ -2005,9 +2169,11 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       visualPictureUrl: fixDriveUrl(getVal('visualpictureurl') || getVal('visualpicture') || cleanStr(row[4])),
       thermalImageUrl: fixDriveUrl(getVal('thermalimageurl') || getVal('thermalimage') || cleanStr(row[5]))
     };
+    const visKey = eqId.trim().toLowerCase();
     visuals[eqId] = visRecord;
-    if (!visualsHistory[eqId]) visualsHistory[eqId] = [];
-    visualsHistory[eqId].push(visRecord);
+    visuals[visKey] = visRecord;
+    if (!visualsHistory[visKey]) visualsHistory[visKey] = [];
+    visualsHistory[visKey].push(visRecord);
   });
 
   // Parse Page 4: PD & Diagnostic Data (Dynamic & Header-driven, keeping both latest map and full history)
@@ -2027,7 +2193,7 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
 
     const pdRawTs = getVal('timestamp') || cleanStr(row[1]);
     const onlinePrpdAmplitudeVal = parseFloat(getVal('onlinepdamplitudemvpc') || getVal('onlinepdamplitude') || cleanStr(row[12]));
-    const onlinePrpdAvgAmplitudeVal = parseFloat(getVal('onlinepdavgamplitudemvpc') || getVal('onlinepdavgamplitude') || getVal('onlineprpdavgamplitude'));
+    const onlinePrpdAvgAmplitudeVal = parseFloat(getVal('onlinepdavgamplitudemvpc') || getVal('onlinepdavgamplitude') || getVal('onlineprpdavgamplitude') || cleanStr(row[44]));
     const onlinePrpdRepetitionRateVal = parseFloat(getVal('onlinepdpulseratepps') || getVal('onlinepdrepetitionrate') || getVal('onlinepdpulserate') || cleanStr(row[13]));
     const offlineMaxDischargeVal = parseFloat(getVal('offlinemaxdischargeqmaxnc') || getVal('offlinemaxdischarge') || cleanStr(row[20]));
     const offlineInceptionVoltageVal = parseFloat(getVal('offlineinceptionvoltagekv') || getVal('offlineinceptionvoltage') || cleanStr(row[22]));
@@ -2082,7 +2248,7 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       locationType: getVal('locationtype') || cleanStr(row[8]),
       substation: getVal('substation') || cleanStr(row[9]),
       onlinePrpdImageUrl: fixDriveUrl(getVal('onlineprpdpictururl') || getVal('onlineprpdpictureurl') || getVal('onlineprpdimageurl') || cleanStr(row[10])),
-      onlinePrpdChannel: getVal('onlineprpdchannel') || getVal('onlinepdchannel') || undefined,
+      onlinePrpdChannel: getVal('onlineprpdchannel') || getVal('onlinepdchannel') || cleanStr(row[43]) || undefined,
       onlinePrpdPhase: getVal('onlineprpdphase') || cleanStr(row[11]),
       onlinePrpdAmplitude: !isNaN(onlinePrpdAmplitudeVal) ? onlinePrpdAmplitudeVal : undefined,
       onlinePrpdAvgAmplitude: !isNaN(onlinePrpdAvgAmplitudeVal) ? onlinePrpdAvgAmplitudeVal : undefined,
@@ -2125,21 +2291,21 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       offlineIndividualDefectsJson: offlineDefectsJsonVal || undefined,
       offlineIndividualDefects: parsedDefects
     };
+    const pdKey = eqId.trim().toLowerCase();
     pdDiagnostics[eqId] = pdRecord;
-    if (!pdDiagnosticsHistory[eqId]) pdDiagnosticsHistory[eqId] = [];
-    pdDiagnosticsHistory[eqId].push(pdRecord);
+    pdDiagnostics[pdKey] = pdRecord;
+    if (!pdDiagnosticsHistory[pdKey]) pdDiagnosticsHistory[pdKey] = [];
+    pdDiagnosticsHistory[pdKey].push(pdRecord);
   });
 
-  // Track chronological occurrence index & consumed Tab 2/3/4 entries per equipmentId
-  const eqOccurrenceCursor: Record<string, number> = {};
-  const consumedEngIndices: Record<string, Set<number>> = {};
-  const consumedVisIndices: Record<string, Set<number>> = {};
-  const consumedPdIndices: Record<string, Set<number>> = {};
-  const baseGeneralByEqId: Record<string, GeneralInformation> = {};
+  const normEqKey = (id?: string) => (id || '').trim().toLowerCase();
+  const getDayKey = (ts?: string) => (ts ? getBangkokTimestamp(ts).slice(0, 10) : '');
 
   const getTsMsSafe = (ts?: string) => {
     if (!ts) return 0;
-    const d = new Date(ts.replace(/-/g, '/'));
+    const norm = getBangkokTimestamp(ts);
+    const iso = norm.match(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/) ? `${norm.replace(' ', 'T')}+07:00` : norm;
+    const d = new Date(iso);
     return isNaN(d.getTime()) ? 0 : d.getTime();
   };
 
@@ -2182,6 +2348,13 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       ...eng,
       ...vis,
       ...pd,
+      number: gen.number || eng.number || pd.number || vis.number || 1,
+      peaNumber: gen.peaNumber || pd.peaNumber || '',
+      voltageLevel: gen.voltageLevel || pd.voltageLevel || '',
+      city: gen.city || pd.city || '',
+      equipmentType: gen.equipmentType || pd.equipmentType || 'Underground Cable',
+      locationType: gen.locationType || pd.locationType || 'Substation',
+      substationName: gen.substationName || pd.substation || 'Main Station',
       timestamp: eng.timestamp || pd.timestamp || vis.timestamp || gen.timestamp,
       operatorName: eng.operatorName || pd.operatorName || vis.operatorName || gen.operatorName,
       pdDiagnostics: Object.keys(pd).length > 0 ? (pd as PDDiagnosticInformation) : undefined,
@@ -2198,65 +2371,225 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
     } as CableAsset;
   };
 
-  // Join them together and compute health index
-  const results: CableAsset[] = generals.map(gen => {
-    const eqId = gen.equipmentId;
-    if (eqId && !baseGeneralByEqId[eqId]) {
-      baseGeneralByEqId[eqId] = gen;
+  // Group General Information row indices by normalized equipmentId
+  const genIndicesByEqKey: Record<string, number[]> = {};
+  const baseGeneralByEqKey: Record<string, GeneralInformation> = {};
+  generals.forEach((g, idx) => {
+    const eqKey = normEqKey(g.equipmentId);
+    if (!eqKey) return;
+    if (!baseGeneralByEqKey[eqKey]) {
+      baseGeneralByEqKey[eqKey] = g;
     }
-
-    const occIdx = eqOccurrenceCursor[eqId] || 0;
-    eqOccurrenceCursor[eqId] = occIdx + 1;
-
-    const engList = engineeringsHistory[eqId] || [];
-    const visList = visualsHistory[eqId] || [];
-    const pdList = pdDiagnosticsHistory[eqId] || [];
-
-    if (!consumedEngIndices[eqId]) consumedEngIndices[eqId] = new Set();
-    if (!consumedVisIndices[eqId]) consumedVisIndices[eqId] = new Set();
-    if (!consumedPdIndices[eqId]) consumedPdIndices[eqId] = new Set();
-
-    const pickIdx = <T extends { timestamp?: string; number?: number }>(list: T[], used: Set<number>): number => {
-      if (list.length === 0) return -1;
-      const byTs = gen.timestamp ? list.findIndex((item, i) => !used.has(i) && item.timestamp === gen.timestamp) : -1;
-      if (byTs !== -1) return byTs;
-      const byNum = list.findIndex((item, i) => !used.has(i) && item.number === gen.number);
-      if (byNum !== -1) return byNum;
-      if (occIdx < list.length && !used.has(occIdx)) return occIdx;
-      return -1;
-    };
-
-    const engIdx = pickIdx(engList, consumedEngIndices[eqId]);
-    if (engIdx !== -1) consumedEngIndices[eqId].add(engIdx);
-    const eng = (engIdx !== -1 ? engList[engIdx] : (engineerings[eqId] || {})) as Partial<EngineeringInformation>;
-
-    const visIdx = pickIdx(visList, consumedVisIndices[eqId]);
-    if (visIdx !== -1) consumedVisIndices[eqId].add(visIdx);
-    const vis = (visIdx !== -1 ? visList[visIdx] : (visuals[eqId] || {})) as Partial<VisualInformation>;
-
-    const pdIdx = pickIdx(pdList, consumedPdIndices[eqId]);
-    if (pdIdx !== -1) consumedPdIndices[eqId].add(pdIdx);
-    const pd = (pdIdx !== -1 ? pdList[pdIdx] : (pdDiagnostics[eqId] || {})) as Partial<PDDiagnosticInformation>;
-
-    return buildJoinedAsset(gen, eng, vis, pd, pdList);
+    if (!genIndicesByEqKey[eqKey]) genIndicesByEqKey[eqKey] = [];
+    genIndicesByEqKey[eqKey].push(idx);
   });
 
-  // Preserve any extra chronological Tab 2 / Tab 3 / Tab 4 inspection rows that lacked a duplicate Tab 1 row
-  Object.keys(baseGeneralByEqId).forEach(eqId => {
-    const baseGen = baseGeneralByEqId[eqId];
-    const engList = engineeringsHistory[eqId] || [];
-    const visList = visualsHistory[eqId] || [];
-    const pdList = pdDiagnosticsHistory[eqId] || [];
+  // Two-pass pairing helper per equipmentId:
+  // Pass 1 claims ALL exact-timestamp, minute-timestamp, and row-number matches across ALL General rows first
+  // so an older Tab 1 baseline lacking a Tab 2/3 entry can NEVER steal newer rows via positional shift.
+  // Pass 2 aligns only genuinely unmatched General rows with remaining unused Tab 2/3/4 items.
+  const pairTabRowsForEquipment = <T extends { timestamp?: string; number?: number }>(
+    genRowsForEq: GeneralInformation[],
+    tabList: T[]
+  ): { matchedIdxForGen: number[]; usedTabIndices: Set<number> } => {
+    const matchedIdxForGen = new Array<number>(genRowsForEq.length).fill(-1);
+    const usedTabIndices = new Set<number>();
+    if (genRowsForEq.length === 0 || tabList.length === 0) {
+      return { matchedIdxForGen, usedTabIndices };
+    }
 
-    const remEng = engList.filter((_, i) => !consumedEngIndices[eqId]?.has(i));
-    const remVis = visList.filter((_, i) => !consumedVisIndices[eqId]?.has(i));
-    const remPd = pdList.filter((_, i) => !consumedPdIndices[eqId]?.has(i));
+    // Pass 1A: Exact Bangkok timestamp or minute-key timestamp
+    genRowsForEq.forEach((gen, k) => {
+      const genNormTs = gen.timestamp ? getBangkokTimestamp(gen.timestamp) : '';
+      const genMinKey = gen.timestamp ? getTimestampMinuteKey(gen.timestamp) : '';
+
+      let matchIdx = genNormTs
+        ? tabList.findIndex((item, i) => !usedTabIndices.has(i) && item.timestamp && getBangkokTimestamp(item.timestamp) === genNormTs)
+        : -1;
+      if (matchIdx === -1 && genMinKey) {
+        matchIdx = tabList.findIndex((item, i) => !usedTabIndices.has(i) && item.timestamp && getTimestampMinuteKey(item.timestamp) === genMinKey);
+      }
+      if (matchIdx !== -1) {
+        matchedIdxForGen[k] = matchIdx;
+        usedTabIndices.add(matchIdx);
+      }
+    });
+
+    // Pass 1B: Row number match (preferring same calendar date first) among remaining rows
+    genRowsForEq.forEach((gen, k) => {
+      if (matchedIdxForGen[k] !== -1 || gen.number === undefined) return;
+      const genDay = getDayKey(gen.timestamp);
+      let matchIdx = genDay
+        ? tabList.findIndex(
+            (item, i) =>
+              !usedTabIndices.has(i) &&
+              item.number === gen.number &&
+              (!item.timestamp || getDayKey(item.timestamp) === genDay)
+          )
+        : -1;
+      if (matchIdx === -1) {
+        matchIdx = tabList.findIndex((item, i) => !usedTabIndices.has(i) && item.number === gen.number);
+      }
+      if (matchIdx !== -1) {
+        matchedIdxForGen[k] = matchIdx;
+        usedTabIndices.add(matchIdx);
+      }
+    });
+
+    // Pass 2: Same calendar date, then tail-aligned positional pairing only among remaining unmatched entries
+    const unmatchedGenPos: number[] = [];
+    genRowsForEq.forEach((_, k) => {
+      if (matchedIdxForGen[k] === -1) unmatchedGenPos.push(k);
+    });
+
+    if (unmatchedGenPos.length > 0 && usedTabIndices.size < tabList.length) {
+      for (const k of unmatchedGenPos) {
+        const genDay = getDayKey(genRowsForEq[k].timestamp);
+        if (!genDay) continue;
+        const sameDayIdx = tabList.findIndex(
+          (item, i) => !usedTabIndices.has(i) && item.timestamp && getDayKey(item.timestamp) === genDay
+        );
+        if (sameDayIdx !== -1) {
+          matchedIdxForGen[k] = sameDayIdx;
+          usedTabIndices.add(sameDayIdx);
+        }
+      }
+
+      const stillUnmatchedGen = unmatchedGenPos.filter(k => matchedIdxForGen[k] === -1);
+      const unusedTab: number[] = [];
+      tabList.forEach((_, i) => {
+        if (!usedTabIndices.has(i)) unusedTab.push(i);
+      });
+
+      const pairCount = Math.min(stillUnmatchedGen.length, unusedTab.length);
+      for (let p = 0; p < pairCount; p++) {
+        const gPos = stillUnmatchedGen[stillUnmatchedGen.length - 1 - p];
+        const tIdx = unusedTab[unusedTab.length - 1 - p];
+        matchedIdxForGen[gPos] = tIdx;
+        usedTabIndices.add(tIdx);
+      }
+    }
+
+    return { matchedIdxForGen, usedTabIndices };
+  };
+
+  const results: CableAsset[] = new Array(generals.length);
+  const consumedEngIndices: Record<string, Set<number>> = {};
+  const consumedVisIndices: Record<string, Set<number>> = {};
+  const consumedPdIndices: Record<string, Set<number>> = {};
+  const resultIndicesByEqKey: Record<string, number[]> = {};
+
+  Object.entries(genIndicesByEqKey).forEach(([eqKey, genIndices]) => {
+    const genRowsForEq = genIndices.map(i => generals[i]);
+    const engList = engineeringsHistory[eqKey] || [];
+    const visList = visualsHistory[eqKey] || [];
+    const pdList = pdDiagnosticsHistory[eqKey] || [];
+
+    const engPairing = pairTabRowsForEquipment(genRowsForEq, engList);
+    const visPairing = pairTabRowsForEquipment(genRowsForEq, visList);
+    const pdPairing = pairTabRowsForEquipment(genRowsForEq, pdList);
+
+    consumedEngIndices[eqKey] = engPairing.usedTabIndices;
+    consumedVisIndices[eqKey] = visPairing.usedTabIndices;
+    consumedPdIndices[eqKey] = pdPairing.usedTabIndices;
+    resultIndicesByEqKey[eqKey] = [];
+
+    genIndices.forEach((globalIdx, k) => {
+      const gen = generals[globalIdx];
+      const engIdx = engPairing.matchedIdxForGen[k];
+      const visIdx = visPairing.matchedIdxForGen[k];
+      const pdIdx = pdPairing.matchedIdxForGen[k];
+
+      const eng = (engIdx !== -1
+        ? engList[engIdx]
+        : (genIndices.length === 1 && engList.length === 1 ? engineerings[eqKey] || {} : {})) as Partial<EngineeringInformation>;
+      const vis = (visIdx !== -1
+        ? visList[visIdx]
+        : (genIndices.length === 1 && visList.length === 1 ? visuals[eqKey] || {} : {})) as Partial<VisualInformation>;
+      const pd = (pdIdx !== -1
+        ? pdList[pdIdx]
+        : (genIndices.length === 1 && pdList.length === 1 ? pdDiagnostics[eqKey] || {} : {})) as Partial<PDDiagnosticInformation>;
+
+      results[globalIdx] = buildJoinedAsset(gen, eng, vis, pd, pdList);
+      resultIndicesByEqKey[eqKey].push(globalIdx);
+    });
+  });
+
+  // Preserve any generals rows with empty equipmentId cleanly
+  generals.forEach((gen, idx) => {
+    if (!results[idx]) {
+      results[idx] = buildJoinedAsset(gen, {}, {}, {}, []);
+    }
+  });
+
+  // Helper to pick the nearest engineering/visual baseline when a Tab 4-only entry lacks matching Tab 2/3 rows
+  const pickNearestByTimestamp = <T extends { timestamp?: string }>(list: T[], targetTs?: string): Partial<T> => {
+    if (!list || list.length === 0) return {};
+    if (!targetTs) return list[list.length - 1];
+    const targetMs = getTsMsSafe(targetTs);
+    if (!targetMs) return list[list.length - 1];
+    let best = list[list.length - 1];
+    let bestDiff = Infinity;
+    for (const item of list) {
+      const ms = getTsMsSafe(item.timestamp);
+      if (!ms) continue;
+      const diff = Math.abs(targetMs - ms);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = item;
+      }
+    }
+    return best;
+  };
+
+  // Attach or preserve any extra chronological Tab 2 / Tab 3 / Tab 4 inspection rows that lacked a duplicate Tab 1 row
+  Object.keys(baseGeneralByEqKey).forEach(eqKey => {
+    const baseGen = baseGeneralByEqKey[eqKey];
+    const engList = engineeringsHistory[eqKey] || [];
+    const visList = visualsHistory[eqKey] || [];
+    const pdList = pdDiagnosticsHistory[eqKey] || [];
+
+    const remEng = engList.filter((_, i) => !consumedEngIndices[eqKey]?.has(i));
+    const remVis = visList.filter((_, i) => !consumedVisIndices[eqKey]?.has(i));
+    let remPd = pdList.filter((_, i) => !consumedPdIndices[eqKey]?.has(i));
+
+    // If an extra Tab 4 row matches an existing joined row for this asset that currently has no pdDiagnostics, attach it there first
+    if (remEng.length === 0 && remVis.length === 0 && remPd.length > 0) {
+      const stillUnattachedPd: PDDiagnosticInformation[] = [];
+      const eqResultIdxs = resultIndicesByEqKey[eqKey] || [];
+      for (const pd of remPd) {
+        const pdDay = getDayKey(pd.timestamp);
+        const targetResIdx = eqResultIdxs.find(rIdx => {
+          const existing = results[rIdx];
+          if (!existing || existing.pdDiagnostics) return false;
+          if (pd.number !== undefined && existing.number === pd.number) return true;
+          return Boolean(pdDay && getDayKey(existing.timestamp) === pdDay);
+        });
+        if (targetResIdx !== undefined) {
+          const existing = results[targetResIdx];
+          results[targetResIdx] = {
+            ...existing,
+            ...pd,
+            equipmentType: existing.equipmentType,
+            locationType: existing.locationType,
+            timestamp: existing.timestamp || pd.timestamp || baseGen.timestamp,
+            operatorName: existing.operatorName || pd.operatorName || baseGen.operatorName,
+            pdDiagnostics: pd,
+            pdDiagnosticsHistory: pdList.length > 0 ? pdList : undefined
+          } as CableAsset;
+        } else {
+          stillUnattachedPd.push(pd);
+        }
+      }
+      remPd = stillUnattachedPd;
+    }
 
     const extraCount = Math.max(remEng.length, remVis.length, remPd.length);
     for (let k = 0; k < extraCount; k++) {
-      const eng = (remEng[k] || {}) as Partial<EngineeringInformation>;
-      const vis = (remVis[k] || {}) as Partial<VisualInformation>;
       const pd = (remPd[k] || {}) as Partial<PDDiagnosticInformation>;
+      const refTs = remEng[k]?.timestamp || remVis[k]?.timestamp || pd.timestamp;
+      const eng = (remEng[k] || (Object.keys(pd).length > 0 ? pickNearestByTimestamp(engList, refTs) : {})) as Partial<EngineeringInformation>;
+      const vis = (remVis[k] || (Object.keys(pd).length > 0 ? pickNearestByTimestamp(visList, refTs) : {})) as Partial<VisualInformation>;
       results.push(buildJoinedAsset(baseGen, eng, vis, pd, pdList));
     }
   });
@@ -2337,7 +2670,7 @@ export async function executeUniversalSheetAppend(
   if (token) {
     try {
       const range = `'${sheetName}'!A1`;
-      const res = await fetchWithBackoff(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanSpreadsheetId)}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED`, {
+      const res = await fetchWithBackoff(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanSpreadsheetId)}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -2522,7 +2855,8 @@ export async function appendGeneralRow(
         }
       } catch (e) {}
     }
-    rowValues = alignRowWithHeaders(headers, rowOrData);
+    if (headers.length === 0) headers = STANDARD_GENERAL_HEADERS;
+    rowValues = alignRowWithHeaders(headers, rowOrData, [], 'general');
   }
 
   await executeUniversalSheetAppend(accessToken, spreadsheetId, 'General Information', [sanitizeRowForSheets(rowValues)]);
@@ -2582,7 +2916,7 @@ export async function fetchLastSheetNumber(accessToken: string | null | undefine
 
   // Fallback to backend read proxy when token is absent or rejected
   try {
-    const proxyRes = await fetch(`/api/sheets/data?spreadsheetId=${encodeURIComponent(spreadsheetId)}`);
+    const proxyRes = await fetch(`/api/sheets/data?spreadsheetId=${encodeURIComponent(spreadsheetId)}&_t=${Date.now()}`);
     if (proxyRes.ok) {
       const proxyData = await proxyRes.json().catch(() => ({}));
       const genRows: any[][] = proxyData?.valueRanges?.[0]?.values || [];
@@ -2615,7 +2949,8 @@ export async function appendEngineeringRow(accessToken: string | null | undefine
         }
       } catch (e) {}
     }
-    rowValues = alignRowWithHeaders(headers, rowOrData);
+    if (headers.length === 0) headers = STANDARD_ENGINEERING_HEADERS;
+    rowValues = alignRowWithHeaders(headers, rowOrData, [], 'engineering');
   }
 
   await executeUniversalSheetAppend(accessToken, spreadsheetId, 'Engineering Information', [sanitizeRowForSheets(rowValues)]);
@@ -2628,8 +2963,11 @@ export async function appendEngineeringRowsBatch(accessToken: string | null | un
 }
 
 // Append new visual images row
-export async function appendVisualRow(accessToken: string | null | undefined, spreadsheetId: string, row: any[]) {
-  await executeUniversalSheetAppend(accessToken, spreadsheetId, 'Visual & Thermal Images', [sanitizeRowForSheets(row)]);
+export async function appendVisualRow(accessToken: string | null | undefined, spreadsheetId: string, rowOrData: any[] | Record<string, any>) {
+  const rowValues = Array.isArray(rowOrData)
+    ? rowOrData
+    : alignRowWithHeaders(STANDARD_VISUAL_HEADERS, rowOrData, [], 'visual');
+  await executeUniversalSheetAppend(accessToken, spreadsheetId, 'Visual & Thermal Images', [sanitizeRowForSheets(rowValues)]);
 }
 
 // Append multiple visual rows in a SINGLE API call
@@ -2675,7 +3013,7 @@ export async function ensurePdDiagnosticsSheetExists(
                   title: 'PD & Diagnostic Data',
                   gridProperties: {
                     frozenRowCount: 1,
-                    columnCount: Math.max(46, PD_DIAGNOSTIC_HEADERS.length)
+                    columnCount: Math.max(52, PD_DIAGNOSTIC_HEADERS.length + 5)
                   }
                 }
               }
@@ -2693,9 +3031,10 @@ export async function ensurePdDiagnosticsSheetExists(
       pdSheetId = addSheetData.replies?.[0]?.addSheet?.properties?.sheetId;
       isCreated = true;
     } else {
-      // Sheet already exists: ensure its column count is at least 46 so columns AB-AQ fit
+      // Sheet already exists: ensure its column count is at least 52 so columns AB-AS fit cleanly
       const currentCols = pdSheetObj?.properties?.gridProperties?.columnCount || 26;
-      if (pdSheetId !== undefined && currentCols < PD_DIAGNOSTIC_HEADERS.length) {
+      const requiredCols = Math.max(52, PD_DIAGNOSTIC_HEADERS.length + 5);
+      if (pdSheetId !== undefined && currentCols < requiredCols) {
         await fetchWithBackoff(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`, {
           method: 'POST',
           headers: {
@@ -2708,7 +3047,7 @@ export async function ensurePdDiagnosticsSheetExists(
                 appendDimension: {
                   sheetId: pdSheetId,
                   dimension: 'COLUMNS',
-                  length: PD_DIAGNOSTIC_HEADERS.length - currentCols + 3
+                  length: requiredCols - currentCols
                 }
               }
             ]
@@ -2717,15 +3056,19 @@ export async function ensurePdDiagnosticsSheetExists(
       }
     }
 
-    // Always ensure all 43 headers (A1:AQ1) are written and formatted on 'PD & Diagnostic Data'
-    await fetchWithBackoff(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/%27PD%20%26%20Diagnostic%20Data%27%21A1:AQ1?valueInputOption=USER_ENTERED`, {
+    const pdTitle = pdSheetObj?.properties?.title || 'PD & Diagnostic Data';
+    const pdEndCol = getSheetColumnLetter(PD_DIAGNOSTIC_HEADERS.length - 1);
+    const pdHeaderRange = `'${pdTitle}'!A1:${pdEndCol}1`;
+
+    // Always ensure all 45 headers (A1:AS1) are written and formatted on 'PD & Diagnostic Data'
+    await fetchWithBackoff(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(pdHeaderRange)}?valueInputOption=USER_ENTERED`, {
       method: 'PUT',
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        range: "'PD & Diagnostic Data'!A1:AQ1",
+        range: pdHeaderRange,
         majorDimension: 'ROWS',
         values: [PD_DIAGNOSTIC_HEADERS]
       })
@@ -2820,180 +3163,260 @@ export async function clearPdDiagnosticsSheetData(accessToken: string, spreadshe
   }
 }
 
-// Synchronize Tab 4 ("PD & Diagnostic Data") Columns A through J using data in Tab 1 ("General Information") for a single spreadsheet
+// Per-spreadsheet serialization lock to prevent concurrent Tab 4 reads/writes from racing
+const tab4WriteLocks = new Map<string, Promise<any>>();
+
+async function withTab4WriteLock<T>(spreadsheetId: string, fn: () => Promise<T>): Promise<T> {
+  const key = normalizeSpreadsheetId(spreadsheetId) || '__default__';
+  const prev = tab4WriteLocks.get(key) || Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const chained = prev.catch(() => {}).then(() => current);
+  tab4WriteLocks.set(key, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (tab4WriteLocks.get(key) === chained) {
+      tab4WriteLocks.delete(key);
+    }
+  }
+}
+
+async function resolveTabTitles(accessToken: string | null | undefined, spreadsheetId: string): Promise<{ genTitle: string; pdTitle: string }> {
+  let genTitle = 'General Information';
+  let pdTitle = 'PD & Diagnostic Data';
+  if (!accessToken) return { genTitle, pdTitle };
+  try {
+    const metaRes = await fetchWithBackoff(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties.title`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (metaRes.ok) {
+      const meta = await metaRes.json();
+      const titles: string[] = (meta.sheets || []).map((s: any) => s?.properties?.title).filter(Boolean);
+      const foundGen = titles.find(t => /general/i.test(t)) || titles[0];
+      const foundPd = titles.find(t => {
+        const lower = t.toLowerCase().trim();
+        return (lower.includes('pd') && lower.includes('diagnostic')) || lower === 'pd data' || lower === 'sheet4';
+      });
+      if (foundGen) genTitle = foundGen;
+      if (foundPd) pdTitle = foundPd;
+    }
+  } catch (e) {}
+  return { genTitle, pdTitle };
+}
+
+// Synchronize Tab 4 ("PD & Diagnostic Data") Columns A through J ONLY using data in Tab 1 ("General Information").
+// Strictly non-destructive: never overwrites Columns K–AS and never calls :clear over existing diagnostic rows.
 export async function syncSingleSpreadsheetTab4FromTab1(accessToken: string, spreadsheetId: string): Promise<{
   success: boolean;
   syncedRowsCount: number;
 }> {
-  if (!accessToken || !spreadsheetId) return { success: false, syncedRowsCount: 0 };
+  const cleanId = normalizeSpreadsheetId(spreadsheetId);
+  if (!accessToken || !cleanId) return { success: false, syncedRowsCount: 0 };
 
-  try {
-    // 1. Ensure Tab 4 exists with standard headers
-    await ensurePdDiagnosticsSheetExists(accessToken, spreadsheetId, false);
+  return withTab4WriteLock(cleanId, async () => {
+    try {
+      // 1. Ensure Tab 4 exists with standard headers (never backfill mock rows)
+      await ensurePdDiagnosticsSheetExists(accessToken, cleanId, false);
+      const { genTitle, pdTitle } = await resolveTabTitles(accessToken, cleanId);
 
-    // 2. Fetch Tab 1 (General Information) and Tab 4 (PD & Diagnostic Data)
-    const ranges = [
-      "'General Information'!A1:AZ",
-      "'PD & Diagnostic Data'!A1:AZ"
-    ];
+      // 2. Fetch Tab 1 and Tab 4
+      const ranges = [`'${genTitle}'!A1:AZ`, `'${pdTitle}'!A1:AZ`];
+      const fetchRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${cleanId}/values:batchGet?${ranges.map(r => `ranges=${encodeURIComponent(r)}`).join('&')}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
 
-    const fetchRes = await fetchWithBackoff(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${ranges.map(r => `ranges=${encodeURIComponent(r)}`).join('&')}`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
-
-    if (!fetchRes.ok) {
-      console.warn(`Failed to fetch sheets for Tab 4 sync on spreadsheet ${spreadsheetId}`);
-      return { success: false, syncedRowsCount: 0 };
-    }
-
-    const data = await fetchRes.json();
-    const valueRanges = data.valueRanges || [];
-
-    const genRows: any[][] = valueRanges[0]?.values || [];
-    const pdRows: any[][] = valueRanges[1]?.values || [];
-
-    if (genRows.length <= 1) {
-      // Tab 1 has no data rows yet
-      return { success: true, syncedRowsCount: 0 };
-    }
-
-    const genHeaders = genRows[0] || [];
-    const genDataRows = genRows.slice(1);
-    const pdHeaders = pdRows[0] || PD_DIAGNOSTIC_HEADERS;
-    const pdDataRows = pdRows.slice(1);
-
-    const cleanStr = (val: any) => (val === undefined || val === null) ? '' : String(val).trim();
-
-    // Map existing diagnostic measurements from Tab 4 (Columns K through AQ) keyed by eqId::timestamp AND fallback eqId
-    const existingDiagMap: Record<string, string[]> = {};
-    const getPdVal = (row: any[], headerName: string) => {
-      const idx = pdHeaders.findIndex((h: string) => normalizeHeader(h) === normalizeHeader(headerName));
-      return idx !== -1 && idx < row.length ? cleanStr(row[idx]) : '';
-    };
-
-    pdDataRows.forEach(row => {
-      let eqId = getPdVal(row, 'equipmentid') || cleanStr(row[3]);
-      if (!eqId) return;
-      eqId = eqId.toLowerCase().trim();
-      const pdTs = getPdVal(row, 'timestamp') || cleanStr(row[1]);
-
-      // Diagnostic columns start from column 10 (0-indexed: K=10, L=11, ... AQ=42)
-      const diagCols: string[] = [];
-      for (let c = 10; c < PD_DIAGNOSTIC_HEADERS.length; c++) {
-        diagCols.push(c < row.length ? cleanStr(row[c]) : '');
-      }
-      if (pdTs) {
-        existingDiagMap[`${eqId}::${pdTs}`] = diagCols;
-      }
-      existingDiagMap[eqId] = diagCols;
-    });
-
-    // Extract helper for Tab 1
-    const getGenVal = (row: any[], headerName: string) => {
-      const idx = genHeaders.findIndex((h: string) => normalizeHeader(h) === normalizeHeader(headerName));
-      return idx !== -1 && idx < row.length ? cleanStr(row[idx]) : '';
-    };
-
-    const newPdRows: any[][] = [];
-
-    genDataRows.forEach((genRow: any[], index: number) => {
-      // Check if row has any non-blank content
-      const hasContent = genRow.some(cell => cell !== undefined && cell !== null && String(cell).trim() !== '');
-      if (!hasContent) return;
-
-      const number = getGenVal(genRow, 'number') || getGenVal(genRow, 'no') || cleanStr(genRow[0]) || (index + 1);
-      const timestamp = getGenVal(genRow, 'timestamp') || getGenVal(genRow, 'date') || cleanStr(genRow[1]) || getBangkokTimestamp();
-      const operatorName = getGenVal(genRow, 'nameofuseroradmin') || getGenVal(genRow, 'operatorname') || getGenVal(genRow, 'operator') || cleanStr(genRow[2]);
-      
-      let equipmentId = getGenVal(genRow, 'equipmentid');
-      if (!equipmentId) {
-        if (genRow.length > 32) equipmentId = cleanStr(genRow[32]);
-        else if (genRow.length > 31) equipmentId = cleanStr(genRow[31]);
-        else equipmentId = cleanStr(genRow[15]) || cleanStr(genRow[16]) || '';
+      if (!fetchRes.ok) {
+        console.warn(`Failed to fetch sheets for Tab 4 sync on spreadsheet ${cleanId}`);
+        return { success: false, syncedRowsCount: 0 };
       }
 
-      const peaNumber = getGenVal(genRow, 'peanumberid') || getGenVal(genRow, 'peanumber') || cleanStr(genRow[13]) || '';
-      const voltageLevel = getGenVal(genRow, 'voltagelevelkv') || getGenVal(genRow, 'voltagelevel') || cleanStr(genRow[3]) || '';
-      const city = getGenVal(genRow, 'city') || getGenVal(genRow, 'province') || cleanStr(genRow[4]) || '';
-      const equipmentType = getGenVal(genRow, 'equipmenttype') || cleanStr(genRow[5]) || '';
-      const locationType = getGenVal(genRow, 'locationtype') || cleanStr(genRow[8]) || '';
-      const substation = getGenVal(genRow, 'substation') || getGenVal(genRow, 'substationname') || cleanStr(genRow[9]) || '';
+      const data = await fetchRes.json();
+      const valueRanges = data.valueRanges || [];
+      const genRows: any[][] = valueRanges[0]?.values || [];
+      const pdRows: any[][] = valueRanges[1]?.values || [];
 
-      // Build Columns A through J (indices 0 to 9)
-      const rowCols: any[] = [
-        number,        // Col A: Number
-        timestamp,     // Col B: Timestamp
-        operatorName,  // Col C: Name of user or admin
-        equipmentId,   // Col D: Equipment ID
-        peaNumber,     // Col E: PEA Number (ID)
-        voltageLevel,  // Col F: Voltage Level (kV)
-        city,          // Col G: City
-        equipmentType, // Col H: Equipment type
-        locationType,  // Col I: Location type
-        substation     // Col J: Substation
-      ];
+      if (genRows.length <= 1) {
+        return { success: true, syncedRowsCount: 0 };
+      }
 
-      // Build Columns K through AQ (indices 10 to 42): preserve exact timestamp match first, then equipmentId fallback
-      const lookupEq = equipmentId.toLowerCase().trim();
-      const existingDiag = existingDiagMap[`${lookupEq}::${timestamp}`] || existingDiagMap[lookupEq];
+      const genHeaders = genRows[0] || [];
+      const genDataRows = genRows.slice(1);
+      const pdHeaders = pdRows[0] || PD_DIAGNOSTIC_HEADERS;
+      const pdDataRows = pdRows.slice(1);
+      const cleanStr = (val: any) => (val === undefined || val === null) ? '' : String(val).trim();
 
-      for (let c = 10; c < PD_DIAGNOSTIC_HEADERS.length; c++) {
-        const diagIdx = c - 10;
-        if (existingDiag && existingDiag[diagIdx] !== undefined) {
-          rowCols.push(existingDiag[diagIdx]);
-        } else {
-          rowCols.push('');
+      const getPdVal = (row: any[], headerName: string) => {
+        const idx = pdHeaders.findIndex((h: string) => normalizeHeader(h) === normalizeHeader(headerName));
+        return idx !== -1 && idx < row.length ? cleanStr(row[idx]) : '';
+      };
+
+      // Build per-inspection lookup indices for existing Tab 4 rows (no cross-row Eq-only cloning)
+      const pdRowByExactTs = new Map<string, number>();
+      const pdRowByMinTs = new Map<string, number>();
+      const pdRowByNumber = new Map<string, number>();
+      const pdRowsByEq = new Map<string, number[]>();
+      const usedPdIndices = new Set<number>();
+
+      pdDataRows.forEach((row, rowIdx) => {
+        let eqId = getPdVal(row, 'equipmentid') || cleanStr(row[3]);
+        if ((!eqId || /^\d+(\.\d+)?$/.test(eqId)) && row.length > 32 && /[A-Z]{1,2}\d-\d+/i.test(cleanStr(row[32]))) {
+          eqId = cleanStr(row[32]);
         }
-      }
+        if (!eqId) return;
+        const eqKey = eqId.toLowerCase().trim();
+        const pdTs = getPdVal(row, 'timestamp') || cleanStr(row[1]);
+        const pdNum = getPdVal(row, 'number') || getPdVal(row, 'no') || cleanStr(row[0]);
+        const normTs = pdTs ? getBangkokTimestamp(pdTs) : '';
+        const minKey = pdTs ? getTimestampMinuteKey(pdTs) : '';
 
-      newPdRows.push(rowCols);
-    });
+        if (normTs && !pdRowByExactTs.has(`${eqKey}::${normTs}`)) {
+          pdRowByExactTs.set(`${eqKey}::${normTs}`, rowIdx);
+        }
+        if (minKey && !pdRowByMinTs.has(`${eqKey}::${minKey}`)) {
+          pdRowByMinTs.set(`${eqKey}::${minKey}`, rowIdx);
+        }
+        if (pdNum && !pdRowByNumber.has(`${eqKey}::${pdNum}`)) {
+          pdRowByNumber.set(`${eqKey}::${pdNum}`, rowIdx);
+        }
+        const list = pdRowsByEq.get(eqKey) || [];
+        list.push(rowIdx);
+        pdRowsByEq.set(eqKey, list);
+      });
 
-    if (newPdRows.length === 0) {
-      return { success: true, syncedRowsCount: 0 };
-    }
+      const getGenVal = (row: any[], headerName: string) => {
+        const idx = genHeaders.findIndex((h: string) => normalizeHeader(h) === normalizeHeader(headerName));
+        return idx !== -1 && idx < row.length ? cleanStr(row[idx]) : '';
+      };
 
-    // 3. Write synchronized rows to Tab 4 starting at A2:AQ
-    const updateRes = await fetchWithBackoff(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`'PD & Diagnostic Data'!A2:AQ${newPdRows.length + 1}`)}?valueInputOption=USER_ENTERED`,
-      {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          range: `'PD & Diagnostic Data'!A2:AQ${newPdRows.length + 1}`,
-          majorDimension: 'ROWS',
-          values: newPdRows
-        })
-      }
-    );
+      const ajUpdates: { range: string; values: any[][] }[] = [];
+      const rowsToAppend: any[][] = [];
+      const genOccByEq = new Map<string, number>();
 
-    // If Tab 4 previously had more rows than newPdRows, clear leftover rows
-    if (pdDataRows.length > newPdRows.length) {
-      const clearStartRow = newPdRows.length + 2;
-      await fetchWithBackoff(
-        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`'PD & Diagnostic Data'!A${clearStartRow}:AQ`)}:clear`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json'
+      genDataRows.forEach((genRow: any[], index: number) => {
+        const hasContent = genRow.some(cell => cell !== undefined && cell !== null && String(cell).trim() !== '');
+        if (!hasContent) return;
+
+        const number = getGenVal(genRow, 'number') || getGenVal(genRow, 'no') || cleanStr(genRow[0]) || String(index + 1);
+        const rawTs = getGenVal(genRow, 'timestamp') || getGenVal(genRow, 'date') || cleanStr(genRow[1]);
+        const timestamp = rawTs ? getBangkokTimestamp(rawTs) : getBangkokTimestamp();
+        const operatorName = getGenVal(genRow, 'nameofuseroradmin') || getGenVal(genRow, 'operatorname') || getGenVal(genRow, 'operator') || cleanStr(genRow[2]);
+
+        let equipmentId = getGenVal(genRow, 'equipmentid');
+        if (!equipmentId) {
+          if (genRow.length > 32) equipmentId = cleanStr(genRow[32]);
+          else if (genRow.length > 31) equipmentId = cleanStr(genRow[31]);
+          else equipmentId = cleanStr(genRow[15]) || cleanStr(genRow[16]) || '';
+        }
+
+        const peaNumber = getGenVal(genRow, 'peanumberid') || getGenVal(genRow, 'peanumber') || cleanStr(genRow[13]) || '';
+        const voltageLevel = getGenVal(genRow, 'voltagelevelkv') || getGenVal(genRow, 'voltagelevel') || cleanStr(genRow[3]) || '';
+        const city = getGenVal(genRow, 'city') || getGenVal(genRow, 'province') || cleanStr(genRow[4]) || '';
+        const equipmentType = getGenVal(genRow, 'equipmenttype') || cleanStr(genRow[5]) || '';
+        const locationType = getGenVal(genRow, 'locationtype') || cleanStr(genRow[8]) || '';
+        const substation = getGenVal(genRow, 'substation') || getGenVal(genRow, 'substationname') || cleanStr(genRow[9]) || '';
+
+        const ajCols = [
+          number,
+          timestamp,
+          operatorName,
+          equipmentId,
+          peaNumber,
+          voltageLevel,
+          city,
+          equipmentType,
+          locationType,
+          substation
+        ];
+
+        const eqKey = equipmentId.toLowerCase().trim();
+        const occ = genOccByEq.get(eqKey) || 0;
+        genOccByEq.set(eqKey, occ + 1);
+
+        const minKey = rawTs ? getTimestampMinuteKey(rawTs) : '';
+        let matchedIdx: number | undefined = undefined;
+
+        const exactCandidate = pdRowByExactTs.get(`${eqKey}::${timestamp}`);
+        if (exactCandidate !== undefined && !usedPdIndices.has(exactCandidate)) {
+          matchedIdx = exactCandidate;
+        } else {
+          const minCandidate = minKey ? pdRowByMinTs.get(`${eqKey}::${minKey}`) : undefined;
+          if (minCandidate !== undefined && !usedPdIndices.has(minCandidate)) {
+            matchedIdx = minCandidate;
+          } else {
+            const numCandidate = pdRowByNumber.get(`${eqKey}::${String(number).trim()}`);
+            if (numCandidate !== undefined && !usedPdIndices.has(numCandidate)) {
+              matchedIdx = numCandidate;
+            } else {
+              const eqList = pdRowsByEq.get(eqKey) || [];
+              if (occ < eqList.length && !usedPdIndices.has(eqList[occ])) {
+                matchedIdx = eqList[occ];
+              }
+            }
           }
         }
-      );
-    }
 
-    return {
-      success: updateRes.ok,
-      syncedRowsCount: newPdRows.length
-    };
-  } catch (err) {
-    console.warn(`Error synchronizing Tab 4 from Tab 1 for spreadsheet ${spreadsheetId}:`, err);
-    return { success: false, syncedRowsCount: 0 };
-  }
+        if (matchedIdx !== undefined) {
+          usedPdIndices.add(matchedIdx);
+          const existingRow = pdDataRows[matchedIdx] || [];
+          const existingNormTs = cleanStr(existingRow[1]) ? getTimestampMinuteKey(existingRow[1]) : '';
+          const targetMinTs = getTimestampMinuteKey(timestamp);
+          const needsAJUpdate =
+            cleanStr(existingRow[0]) !== String(number).trim() ||
+            (targetMinTs && existingNormTs !== targetMinTs) ||
+            cleanStr(existingRow[2]) !== operatorName ||
+            cleanStr(existingRow[3]) !== equipmentId ||
+            cleanStr(existingRow[4]) !== peaNumber ||
+            cleanStr(existingRow[5]) !== voltageLevel ||
+            cleanStr(existingRow[6]) !== city ||
+            cleanStr(existingRow[7]) !== equipmentType ||
+            cleanStr(existingRow[8]) !== locationType ||
+            cleanStr(existingRow[9]) !== substation;
+
+          if (needsAJUpdate) {
+            const sheetRowNumber = matchedIdx + 2;
+            ajUpdates.push({
+              range: `'${pdTitle}'!A${sheetRowNumber}:J${sheetRowNumber}`,
+              values: [ajCols]
+            });
+          }
+        } else {
+          rowsToAppend.push(ajCols);
+        }
+      });
+
+      let syncedCount = 0;
+      if (ajUpdates.length > 0) {
+        const CHUNK = 200;
+        for (let i = 0; i < ajUpdates.length; i += CHUNK) {
+          await batchUpdateSheetRows(accessToken, cleanId, ajUpdates.slice(i, i + CHUNK));
+        }
+        syncedCount += ajUpdates.length;
+      }
+
+      if (rowsToAppend.length > 0) {
+        const CHUNK = 500;
+        for (let i = 0; i < rowsToAppend.length; i += CHUNK) {
+          await executeUniversalSheetAppend(accessToken, cleanId, pdTitle, rowsToAppend.slice(i, i + CHUNK));
+        }
+        syncedCount += rowsToAppend.length;
+      }
+
+      return {
+        success: true,
+        syncedRowsCount: syncedCount
+      };
+    } catch (err) {
+      console.warn(`Error synchronizing Tab 4 from Tab 1 for spreadsheet ${cleanId}:`, err);
+      return { success: false, syncedRowsCount: 0 };
+    }
+  });
 }
 
 // Synchronize Tab 4 Columns A-J across all 12 regional Google Sheets
@@ -3091,42 +3514,121 @@ export async function clearAll12SheetsPdDiagnosticData(accessToken: string): Pro
   }
 }
 
-// Append new PD diagnostic row
-export async function appendPdDiagnosticRow(accessToken: string | null | undefined, spreadsheetId: string, rowOrData: any[] | Record<string, any>) {
-  const token = getEffectiveGoogleToken(accessToken);
-  if (token) {
-    await ensurePdDiagnosticsSheetExists(token, spreadsheetId);
-  }
-  let rowValues: any[];
-  if (Array.isArray(rowOrData)) {
-    rowValues = rowOrData;
-  } else {
-    let headers: string[] = [];
-    if (token) {
-      try {
-        const resHeaders = await fetchWithBackoff(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/%27PD%20%26%20Diagnostic%20Data%27%21A1:AQ1`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        const dataHeaders = resHeaders.ok ? await resHeaders.json() : null;
-        const fetchedHeaders: string[] = dataHeaders?.values?.[0] || [];
-        headers = fetchedHeaders.length >= PD_DIAGNOSTIC_HEADERS.length ? fetchedHeaders : PD_DIAGNOSTIC_HEADERS;
-      } catch (e) {}
-    }
-    if (headers.length === 0) headers = PD_DIAGNOSTIC_HEADERS;
-    rowValues = alignRowWithHeaders(headers, rowOrData);
+// Deterministically upsert a PD diagnostic row into Tab 4 (updates matching row via PUT if pre-synced, or appends full 45 columns via INSERT_ROWS)
+export async function upsertPdDiagnosticRow(
+  accessToken: string | null | undefined,
+  spreadsheetId: string,
+  rowOrData: any[] | Record<string, any>
+) {
+  const cleanSpreadsheetId = normalizeSpreadsheetId(spreadsheetId);
+  if (!cleanSpreadsheetId) {
+    throw new Error('Google Sheets write failed for "PD & Diagnostic Data": Target Spreadsheet ID is missing or empty.');
   }
 
-  await executeUniversalSheetAppend(accessToken, spreadsheetId, 'PD & Diagnostic Data', [sanitizeRowForSheets(rowValues)]);
+  return withTab4WriteLock(cleanSpreadsheetId, async () => {
+    const token = getEffectiveGoogleToken(accessToken);
+    if (token) {
+      await ensurePdDiagnosticsSheetExists(token, cleanSpreadsheetId, false);
+    }
+
+    const { pdTitle } = await resolveTabTitles(token, cleanSpreadsheetId);
+    let pdRows: any[][] = [];
+
+    if (token) {
+      try {
+        const resAll = await fetchWithBackoff(
+          `https://sheets.googleapis.com/v4/spreadsheets/${cleanSpreadsheetId}/values/${encodeURIComponent(`'${pdTitle}'!A1:AZ`)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (resAll.ok) {
+          const dataAll = await resAll.json();
+          pdRows = dataAll?.values || [];
+        }
+      } catch (e) {}
+    }
+
+    if (pdRows.length === 0) {
+      try {
+        const proxyRes = await fetch(`/api/sheets/data?spreadsheetId=${encodeURIComponent(cleanSpreadsheetId)}`);
+        if (proxyRes.ok) {
+          const proxyData = await proxyRes.json();
+          pdRows = proxyData?.valueRanges?.[3]?.values || [];
+        }
+      } catch (e) {}
+    }
+
+    const fetchedHeaders: string[] = pdRows[0] || [];
+    const headers = fetchedHeaders.length >= PD_DIAGNOSTIC_HEADERS.length ? fetchedHeaders : PD_DIAGNOSTIC_HEADERS;
+    const maxColLetter = getSheetColumnLetter(headers.length - 1);
+
+    let rowValues: any[];
+    if (Array.isArray(rowOrData)) {
+      rowValues = rowOrData;
+    } else {
+      rowValues = alignRowWithHeaders(headers, rowOrData, [], 'pd');
+    }
+
+    const cleanStr = (v: any) => (v === undefined || v === null ? '' : String(v).trim());
+    const targetNumber = Array.isArray(rowOrData) ? cleanStr(rowOrData[0]) : cleanStr(rowOrData.number);
+    const targetRawTs = Array.isArray(rowOrData) ? cleanStr(rowOrData[1]) : cleanStr(rowOrData.timestamp);
+    const targetNormTs = targetRawTs ? getBangkokTimestamp(targetRawTs) : '';
+    const targetMinTs = targetRawTs ? getTimestampMinuteKey(targetRawTs) : '';
+    const targetEqId = (Array.isArray(rowOrData) ? cleanStr(rowOrData[3]) : cleanStr(rowOrData.equipmentId)).toLowerCase();
+
+    let matchedSheetRowIndex = -1;
+    if (targetEqId && pdRows.length > 1) {
+      const pdDataRows = pdRows.slice(1);
+      const eqColIdx = headers.findIndex(h => normalizeHeader(h) === 'equipmentid');
+      const resolvedEqCol = eqColIdx !== -1 ? eqColIdx : 3;
+
+      for (let i = pdDataRows.length - 1; i >= 0; i--) {
+        const row = pdDataRows[i] || [];
+        const rowEq = cleanStr(row[resolvedEqCol]).toLowerCase();
+        if (!rowEq || rowEq !== targetEqId) continue;
+
+        const rowNum = cleanStr(row[0]);
+        const rowRawTs = cleanStr(row[1]);
+        const rowNormTs = rowRawTs ? getBangkokTimestamp(rowRawTs) : '';
+        const rowMinTs = rowRawTs ? getTimestampMinuteKey(rowRawTs) : '';
+
+        const tsMatches =
+          (targetNormTs && rowNormTs && targetNormTs === rowNormTs) ||
+          (targetMinTs && rowMinTs && targetMinTs === rowMinTs);
+        const numMatches = Boolean(targetNumber && rowNum && rowNum === targetNumber);
+
+        if (tsMatches || numMatches) {
+          matchedSheetRowIndex = i + 2;
+          break;
+        }
+      }
+    }
+
+    const sanitized = sanitizeRowForSheets(rowValues);
+    if (matchedSheetRowIndex > 1) {
+      await executeUniversalSheetUpdate(accessToken, cleanSpreadsheetId, pdTitle, matchedSheetRowIndex, [sanitized], maxColLetter);
+    } else {
+      await executeUniversalSheetAppend(accessToken, cleanSpreadsheetId, pdTitle, [sanitized]);
+    }
+  });
+}
+
+// Append new PD diagnostic row
+export async function appendPdDiagnosticRow(accessToken: string | null | undefined, spreadsheetId: string, rowOrData: any[] | Record<string, any>) {
+  await upsertPdDiagnosticRow(accessToken, spreadsheetId, rowOrData);
 }
 
 // Append multiple PD diagnostic rows in a SINGLE API call
 export async function appendPdDiagnosticRowsBatch(accessToken: string | null | undefined, spreadsheetId: string, rowsValues: any[][]) {
   if (!rowsValues || rowsValues.length === 0) return;
-  const token = getEffectiveGoogleToken(accessToken);
-  if (token) {
-    await ensurePdDiagnosticsSheetExists(token, spreadsheetId);
-  }
-  await executeUniversalSheetAppend(accessToken, spreadsheetId, 'PD & Diagnostic Data', rowsValues.map(sanitizeRowForSheets));
+  const cleanSpreadsheetId = normalizeSpreadsheetId(spreadsheetId);
+  await withTab4WriteLock(cleanSpreadsheetId, async () => {
+    const token = getEffectiveGoogleToken(accessToken);
+    if (token) {
+      await ensurePdDiagnosticsSheetExists(token, cleanSpreadsheetId, false);
+    }
+    const { pdTitle } = await resolveTabTitles(token, cleanSpreadsheetId);
+    await executeUniversalSheetAppend(accessToken, cleanSpreadsheetId, pdTitle, rowsValues.map(sanitizeRowForSheets));
+  });
 }
 
 // Update specific spreadsheet row
@@ -3136,49 +3638,70 @@ export async function updateSheetRow(
   sheetName: string,
   rowIndex: number,
   rowValuesOrData: any[] | Record<string, any>,
-  columnRange: string
+  columnRange: string,
+  preloadedHeaders?: string[],
+  preloadedExistingRow?: any[]
 ) {
-  const token = getEffectiveGoogleToken(accessToken);
+  const cleanSpreadsheetId = normalizeSpreadsheetId(spreadsheetId);
+  let token = getEffectiveGoogleToken(accessToken);
+  const lowerSheet = sheetName.toLowerCase();
+  const inferredSheetType: 'general' | 'engineering' | 'visual' | 'pd' | undefined =
+    (lowerSheet.includes('pd') && lowerSheet.includes('diagnostic')) || lowerSheet === 'sheet4' ? 'pd'
+    : lowerSheet.includes('general') || lowerSheet === 'sheet1' ? 'general'
+    : lowerSheet.includes('engineering') || lowerSheet === 'sheet2' ? 'engineering'
+    : (lowerSheet.includes('visual') || lowerSheet.includes('thermal') || lowerSheet === 'sheet3') ? 'visual'
+    : undefined;
+
+  if (token && inferredSheetType === 'pd') {
+    await ensurePdDiagnosticsSheetExists(token, cleanSpreadsheetId, false);
+  }
+
   let rowValues: any[];
-  let maxColLetter = columnRange.split(':')[1] || 'AF';
+  let maxColLetter = columnRange.split(':')[1] || 'AI';
 
   if (Array.isArray(rowValuesOrData)) {
     rowValues = rowValuesOrData;
   } else {
-    let headers: string[] = [];
-    if (token) {
+    let headers: string[] = Array.isArray(preloadedHeaders) && preloadedHeaders.length > 0 ? [...preloadedHeaders] : [];
+    if (headers.length === 0 && token) {
       try {
-        const resHeaders = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`'${sheetName}'!A1:AZ1`)}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
+        const resHeaders = await fetchWithBackoff(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanSpreadsheetId)}/values/${encodeURIComponent(`'${sheetName}'!A1:AZ1`)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
         if (resHeaders.ok) {
           const dataHeaders = await resHeaders.json();
           headers = dataHeaders.values?.[0] || [];
+        } else if (clearExpiredGoogleTokenIf401(resHeaders.status, token)) {
+          token = null;
         }
       } catch (e) {}
     }
-    rowValues = alignRowWithHeaders(headers, rowValuesOrData);
-    
-    // Calculate max target column letter dynamically
+
+    if (headers.length === 0) {
+      if (inferredSheetType === 'pd') headers = PD_DIAGNOSTIC_HEADERS;
+      else if (inferredSheetType === 'general') headers = STANDARD_GENERAL_HEADERS;
+      else if (inferredSheetType === 'engineering') headers = STANDARD_ENGINEERING_HEADERS;
+      else if (inferredSheetType === 'visual') headers = STANDARD_VISUAL_HEADERS;
+    } else if (inferredSheetType === 'pd' && headers.length < PD_DIAGNOSTIC_HEADERS.length) {
+      headers = PD_DIAGNOSTIC_HEADERS;
+    } else if (inferredSheetType === 'general' && headers.length >= 33 && headers.length < STANDARD_GENERAL_HEADERS.length && normalizeHeader(headers[32]) === 'equipmentid') {
+      if (headers.length === 33) headers.push('QR Document', 'Phase');
+      else if (headers.length === 34 && !headers.some(h => normalizeHeader(h) === 'phase')) headers.push('Phase');
+    }
+
+    rowValues = alignRowWithHeaders(headers, rowValuesOrData, preloadedExistingRow || [], inferredSheetType);
+
     if (headers.length > 0) {
-      const getColumnLetter = (colIdx: number) => {
-        let temp = colIdx;
-        let letter = '';
-        while (temp >= 0) {
-          letter = String.fromCharCode((temp % 26) + 65) + letter;
-          temp = Math.floor(temp / 26) - 1;
-        }
-        return letter;
-      };
-      maxColLetter = getColumnLetter(headers.length - 1);
+      maxColLetter = getSheetColumnLetter(headers.length - 1);
     }
   }
 
-  await executeUniversalSheetUpdate(accessToken, spreadsheetId, sheetName, rowIndex, [rowValues], maxColLetter);
+  await executeUniversalSheetUpdate(token || accessToken, cleanSpreadsheetId, sheetName, rowIndex, [rowValues], maxColLetter);
 
-  if (token && sheetName.toLowerCase().includes('general')) {
-    syncSingleSpreadsheetTab4FromTab1(token, spreadsheetId).catch(err => {
-      console.warn(`[Auto-Link Tab 4] Post-update sync notice for spreadsheet ${spreadsheetId}:`, err);
+  if (token && inferredSheetType === 'general') {
+    syncSingleSpreadsheetTab4FromTab1(token, cleanSpreadsheetId).catch(err => {
+      console.warn(`[Auto-Link Tab 4] Post-update sync notice for spreadsheet ${cleanSpreadsheetId}:`, err);
     });
   }
 }
@@ -3291,50 +3814,165 @@ export async function batchUpdateSheetRows(
   }
 }
 
-// Fetch row mappings for an equipmentId or specific record number to support overwrite edits
+export interface ResolvedSheetRowIndices {
+  genRowIndex: number;
+  engRowIndex: number;
+  visRowIndex: number;
+  pdRowIndex: number;
+  fetchSucceeded: boolean;
+  genTitle: string;
+  engTitle: string;
+  visTitle: string;
+  pdTitle: string;
+  genHeaders: string[];
+  engHeaders: string[];
+  visHeaders: string[];
+  pdHeaders: string[];
+  genExistingRow: any[];
+  engExistingRow: any[];
+  visExistingRow: any[];
+  genRowNumber?: any;
+  engRowNumber?: any;
+  visRowNumber?: any;
+}
+
+// Fetch row mappings for an equipmentId (optionally narrowed by timestamp / recordNumber) to support overwrite edits
 export async function fetchSheetsRowIndices(
   accessToken: string | null | undefined,
   spreadsheetId: string,
   equipmentId: string,
-  recordNumber?: number
-): Promise<{ genRowIndex: number; engRowIndex: number; visRowIndex: number; pdRowIndex: number }> {
-  const token = getEffectiveGoogleToken(accessToken);
+  recordNumber?: number,
+  recordTimestamp?: string
+): Promise<ResolvedSheetRowIndices> {
+  const cleanSpreadsheetId = normalizeSpreadsheetId(spreadsheetId);
+  let token = getEffectiveGoogleToken(accessToken);
+
+  let genTitle = 'General Information';
+  let engTitle = 'Engineering Information';
+  let visTitle = 'Visual & Thermal Images';
+  let pdTitle = 'PD & Diagnostic Data';
+
   let genRows: any[][] = [];
   let engRows: any[][] = [];
   let visRows: any[][] = [];
   let pdRows: any[][] = [];
+  let directSucceeded = false;
 
-  // 1. Try Direct Google Sheets API if token available
-  if (token) {
+  // 1. Try Direct Google Sheets API dynamically using actual tab titles present in the spreadsheet
+  if (token && cleanSpreadsheetId) {
     try {
-      const ranges = [
-        "'General Information'!A1:AZ",
-        "'Engineering Information'!A1:AZ",
-        "'Visual & Thermal Images'!A1:AZ",
-        "'PD & Diagnostic Data'!A1:AZ"
-      ];
+      const metaRes = await fetchWithRetry(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanSpreadsheetId)}?fields=properties.title,sheets.properties`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (metaRes.ok) {
+        const meta = await metaRes.json();
+        const sheetsMeta: any[] = meta.sheets || [];
+        const genSheet = sheetsMeta.find((s: any) => /general/i.test(s.properties?.title || '') || (s.properties?.title || '').toLowerCase() === 'sheet1') || sheetsMeta[0];
+        const engSheet = sheetsMeta.find((s: any) => /engineering/i.test(s.properties?.title || '') || (s.properties?.title || '').toLowerCase() === 'sheet2') || (sheetsMeta.length > 1 ? sheetsMeta[1] : null);
+        const visSheet = sheetsMeta.find((s: any) => /(visual|thermal|image)/i.test(s.properties?.title || '') || (s.properties?.title || '').toLowerCase() === 'sheet3') || (sheetsMeta.length > 2 ? sheetsMeta[2] : null);
+        const pdSheet = sheetsMeta.find((s: any) => /(pd|diagnostic)/i.test(s.properties?.title || '') || (s.properties?.title || '').toLowerCase() === 'sheet4');
 
-      const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?${ranges.map(r => `ranges=${encodeURIComponent(r)}`).join('&')}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
+        if (genSheet?.properties?.title) genTitle = genSheet.properties.title;
+        if (engSheet?.properties?.title) engTitle = engSheet.properties.title;
+        if (visSheet?.properties?.title) visTitle = visSheet.properties.title;
+        if (pdSheet?.properties?.title) pdTitle = pdSheet.properties.title;
 
-      if (res.ok) {
-        const data = await res.json();
-        const valueRanges = data.valueRanges || [];
-        genRows = valueRanges[0]?.values || [];
-        engRows = valueRanges[1]?.values || [];
-        visRows = valueRanges[2]?.values || [];
-        pdRows = valueRanges[3]?.values || [];
+        const rangesToFetch: string[] = [`'${genTitle}'!A1:AZ`];
+        const rangeIdx: { gen: number; eng?: number; vis?: number; pd?: number } = { gen: 0 };
+        if (engSheet?.properties?.title) {
+          rangeIdx.eng = rangesToFetch.length;
+          rangesToFetch.push(`'${engTitle}'!A1:AZ`);
+        }
+        if (visSheet?.properties?.title) {
+          rangeIdx.vis = rangesToFetch.length;
+          rangesToFetch.push(`'${visTitle}'!A1:AZ`);
+        }
+        if (pdSheet?.properties?.title) {
+          rangeIdx.pd = rangesToFetch.length;
+          rangesToFetch.push(`'${pdTitle}'!A1:AZ`);
+        }
+
+        const res = await fetchWithRetry(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanSpreadsheetId)}/values:batchGet?${rangesToFetch.map(r => `ranges=${encodeURIComponent(r)}`).join('&')}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const valueRanges = data.valueRanges || [];
+          genRows = valueRanges[rangeIdx.gen]?.values || [];
+          engRows = rangeIdx.eng !== undefined ? (valueRanges[rangeIdx.eng]?.values || []) : [];
+          visRows = rangeIdx.vis !== undefined ? (valueRanges[rangeIdx.vis]?.values || []) : [];
+          pdRows = rangeIdx.pd !== undefined ? (valueRanges[rangeIdx.pd]?.values || []) : [];
+          directSucceeded = true;
+        } else if (clearExpiredGoogleTokenIf401(res.status, token)) {
+          token = null;
+        }
+      } else {
+        if (clearExpiredGoogleTokenIf401(metaRes.status, token)) {
+          token = null;
+        }
       }
     } catch (e) {
-      console.warn('Direct fetchSheetsRowIndices batchGet failed, falling back to server CSV proxy:', e);
+      console.warn('Direct fetchSheetsRowIndices failed, falling back to server Sheets resolver:', e);
     }
   }
 
-  // 2. Fallback to /api/sheets/data (CSV proxy) for credential users or when token fails
-  if (genRows.length === 0 && engRows.length === 0) {
+  // 2. Live Server-Side Sheets v4 Row Resolver (handles Admin delegated token / Service Account cleanly without GViz CSV staleness)
+  if (!directSucceeded && cleanSpreadsheetId) {
     try {
-      const proxyRes = await fetch(`/api/sheets/data?spreadsheetId=${spreadsheetId}`);
+      const authHeaders = await getAuthHeadersForApi().catch(() => ({} as Record<string, string>));
+      const resolveRes = await fetch('/api/sheets/resolve-row-indices', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders
+        },
+        body: JSON.stringify({
+          spreadsheetId: cleanSpreadsheetId,
+          equipmentId,
+          recordNumber,
+          recordTimestamp,
+          token: token || undefined,
+          userEmail: authHeaders['x-pea-user-email'] || undefined
+        })
+      });
+      if (resolveRes.ok) {
+        const resolved = await resolveRes.json().catch(() => null);
+        if (resolved?.success) {
+          return {
+            genRowIndex: typeof resolved.genRowIndex === 'number' ? resolved.genRowIndex : -1,
+            engRowIndex: typeof resolved.engRowIndex === 'number' ? resolved.engRowIndex : -1,
+            visRowIndex: typeof resolved.visRowIndex === 'number' ? resolved.visRowIndex : -1,
+            pdRowIndex: typeof resolved.pdRowIndex === 'number' ? resolved.pdRowIndex : -1,
+            fetchSucceeded: true,
+            genTitle: resolved.genTitle || genTitle,
+            engTitle: resolved.engTitle || engTitle,
+            visTitle: resolved.visTitle || visTitle,
+            pdTitle: resolved.pdTitle || pdTitle,
+            genHeaders: resolved.genHeaders || [],
+            engHeaders: resolved.engHeaders || [],
+            visHeaders: resolved.visHeaders || [],
+            pdHeaders: resolved.pdHeaders || [],
+            genExistingRow: resolved.genExistingRow || [],
+            engExistingRow: resolved.engExistingRow || [],
+            visExistingRow: resolved.visExistingRow || [],
+            genRowNumber: resolved.genRowNumber,
+            engRowNumber: resolved.engRowNumber,
+            visRowNumber: resolved.visRowNumber
+          };
+        }
+      }
+    } catch (e) {
+      console.warn('Server /api/sheets/resolve-row-indices fallback notice:', e);
+    }
+  }
+
+  // 3. Fallback to /api/sheets/data proxy if both direct & server resolver were unavailable
+  let proxySucceeded = false;
+  if (!directSucceeded && cleanSpreadsheetId) {
+    try {
+      const proxyRes = await fetch(`/api/sheets/data?spreadsheetId=${encodeURIComponent(cleanSpreadsheetId)}&_t=${Date.now()}`);
       if (proxyRes.ok) {
         const proxyData = await proxyRes.json();
         if (proxyData.success && Array.isArray(proxyData.valueRanges)) {
@@ -3342,6 +3980,9 @@ export async function fetchSheetsRowIndices(
           engRows = proxyData.valueRanges[1]?.values || [];
           visRows = proxyData.valueRanges[2]?.values || [];
           pdRows = proxyData.valueRanges[3]?.values || [];
+          if (genRows.length > 0 || engRows.length > 0) {
+            proxySucceeded = true;
+          }
         }
       }
     } catch (e) {
@@ -3362,14 +4003,21 @@ export async function fetchSheetsRowIndices(
   const cleanStr = (val: any) => (val === undefined || val === null) ? '' : String(val).trim();
   const searchId = cleanStr(equipmentId).toLowerCase();
 
-  const getColIdxOfEqId = (headers: string[]) => {
-    return headers.findIndex(h => normalizeHeader(h) === 'equipmentid');
-  };
-
+  const getColIdxOfEqId = (headers: string[]) => headers.findIndex(h => normalizeHeader(h) === 'equipmentid');
   const genEqIdIdx = getColIdxOfEqId(genHeaders);
   const engEqIdIdx = getColIdxOfEqId(engHeaders);
   const visEqIdIdx = getColIdxOfEqId(visHeaders);
   const pdEqIdIdx = getColIdxOfEqId(pdHeaders);
+
+  const targetNormTs = recordTimestamp ? getBangkokTimestamp(recordTimestamp) : '';
+  const targetMinKey = recordTimestamp ? getTimestampMinuteKey(recordTimestamp) : '';
+  const matchesTimestamp = (row: any[]) => {
+    if (!targetNormTs || !row?.[1]) return false;
+    const rowNormTs = getBangkokTimestamp(row[1]);
+    if (rowNormTs === targetNormTs) return true;
+    const rowMinKey = getTimestampMinuteKey(row[1]);
+    return Boolean(targetMinKey && rowMinKey && rowMinKey === targetMinKey);
+  };
 
   const findLastMatchingIndex = (rows: any[][], predicate: (row: any[]) => boolean): number => {
     for (let i = rows.length - 1; i >= 0; i--) {
@@ -3378,71 +4026,70 @@ export async function fetchSheetsRowIndices(
     return -1;
   };
 
-  // Find index in General Information (prefer exact recordNumber + equipmentId match, otherwise latest matching row)
+  const resolveTabMatch = (
+    rows: any[][],
+    matchesEq: (row: any[]) => boolean
+  ) => {
+    // Strictly require matchesEq(row) on every strategy so another asset's row is never overwritten
+    let idx = -1;
+    if (targetNormTs) {
+      idx = findLastMatchingIndex(rows, row => matchesEq(row) && matchesTimestamp(row));
+    }
+    if (idx === -1 && recordNumber !== undefined && recordNumber !== null && !isNaN(Number(recordNumber))) {
+      const targetNum = Number(recordNumber);
+      idx = findLastMatchingIndex(rows, row => matchesEq(row) && parseInt(String(row?.[0] || ''), 10) === targetNum);
+    }
+    if (idx === -1) {
+      idx = findLastMatchingIndex(rows, matchesEq);
+    }
+    const existingRow = idx !== -1 ? rows[idx] : [];
+    const rowNumber = existingRow.length > 0 && cleanStr(existingRow[0]) !== '' ? existingRow[0] : undefined;
+    return {
+      rowIndex: idx !== -1 ? idx + 2 : -1,
+      existingRow,
+      rowNumber
+    };
+  };
+
   const matchesGenEq = (row: any[]) => {
+    if (!Array.isArray(row)) return false;
     if (genEqIdIdx !== -1 && row.length > genEqIdIdx && cleanStr(row[genEqIdIdx]).toLowerCase() === searchId) return true;
     if (row.length > 32 && cleanStr(row[32]).toLowerCase() === searchId) return true;
     if (row.length > 31 && cleanStr(row[31]).toLowerCase() === searchId) return true;
     return false;
   };
-  let genIndex = -1;
-  if (recordNumber) {
-    genIndex = findLastMatchingIndex(genDataRows, row => parseInt(row[0]) === recordNumber && matchesGenEq(row));
-    if (genIndex === -1) {
-      genIndex = findLastMatchingIndex(genDataRows, row => parseInt(row[0]) === recordNumber);
-    }
-  }
-  if (genIndex === -1) {
-    genIndex = findLastMatchingIndex(genDataRows, matchesGenEq);
-  }
-
-  // Find index in Engineering Information
   const engTargetIdx = engEqIdIdx !== -1 ? engEqIdIdx : 3;
-  const matchesEngEq = (row: any[]) => row.length > engTargetIdx && cleanStr(row[engTargetIdx]).toLowerCase() === searchId;
-  let engIndex = -1;
-  if (recordNumber) {
-    engIndex = findLastMatchingIndex(engDataRows, row => parseInt(row[0]) === recordNumber && matchesEngEq(row));
-    if (engIndex === -1) {
-      engIndex = findLastMatchingIndex(engDataRows, row => parseInt(row[0]) === recordNumber);
-    }
-  }
-  if (engIndex === -1) {
-    engIndex = findLastMatchingIndex(engDataRows, matchesEngEq);
-  }
-
-  // Find index in Visual & Thermal Images
+  const matchesEngEq = (row: any[]) => Array.isArray(row) && row.length > engTargetIdx && cleanStr(row[engTargetIdx]).toLowerCase() === searchId;
   const visTargetIdx = visEqIdIdx !== -1 ? visEqIdIdx : 3;
-  const matchesVisEq = (row: any[]) => row.length > visTargetIdx && cleanStr(row[visTargetIdx]).toLowerCase() === searchId;
-  let visIndex = -1;
-  if (recordNumber) {
-    visIndex = findLastMatchingIndex(visDataRows, row => parseInt(row[0]) === recordNumber && matchesVisEq(row));
-    if (visIndex === -1) {
-      visIndex = findLastMatchingIndex(visDataRows, row => parseInt(row[0]) === recordNumber);
-    }
-  }
-  if (visIndex === -1) {
-    visIndex = findLastMatchingIndex(visDataRows, matchesVisEq);
-  }
-
-  // Find index in PD & Diagnostic Data
+  const matchesVisEq = (row: any[]) => Array.isArray(row) && row.length > visTargetIdx && cleanStr(row[visTargetIdx]).toLowerCase() === searchId;
   const pdTargetIdx = pdEqIdIdx !== -1 ? pdEqIdIdx : 3;
-  const matchesPdEq = (row: any[]) => row.length > pdTargetIdx && cleanStr(row[pdTargetIdx]).toLowerCase() === searchId;
-  let pdIndex = -1;
-  if (recordNumber) {
-    pdIndex = findLastMatchingIndex(pdDataRows, row => parseInt(row[0]) === recordNumber && matchesPdEq(row));
-    if (pdIndex === -1) {
-      pdIndex = findLastMatchingIndex(pdDataRows, row => parseInt(row[0]) === recordNumber);
-    }
-  }
-  if (pdIndex === -1) {
-    pdIndex = findLastMatchingIndex(pdDataRows, matchesPdEq);
-  }
+  const matchesPdEq = (row: any[]) => Array.isArray(row) && row.length > pdTargetIdx && cleanStr(row[pdTargetIdx]).toLowerCase() === searchId;
+
+  const genMatch = resolveTabMatch(genDataRows, matchesGenEq);
+  const engMatch = resolveTabMatch(engDataRows, matchesEngEq);
+  const visMatch = resolveTabMatch(visDataRows, matchesVisEq);
+  const pdMatch = resolveTabMatch(pdDataRows, matchesPdEq);
 
   return {
-    genRowIndex: genIndex !== -1 ? genIndex + 2 : -1,
-    engRowIndex: engIndex !== -1 ? engIndex + 2 : -1,
-    visRowIndex: visIndex !== -1 ? visIndex + 2 : -1,
-    pdRowIndex: pdIndex !== -1 ? pdIndex + 2 : -1
+    genRowIndex: genMatch.rowIndex,
+    engRowIndex: engMatch.rowIndex,
+    visRowIndex: visMatch.rowIndex,
+    pdRowIndex: pdMatch.rowIndex,
+    fetchSucceeded: directSucceeded || proxySucceeded,
+    genTitle,
+    engTitle,
+    visTitle,
+    pdTitle,
+    genHeaders,
+    engHeaders,
+    visHeaders,
+    pdHeaders,
+    genExistingRow: genMatch.existingRow,
+    engExistingRow: engMatch.existingRow,
+    visExistingRow: visMatch.existingRow,
+    genRowNumber: genMatch.rowNumber,
+    engRowNumber: engMatch.rowNumber,
+    visRowNumber: visMatch.rowNumber
   };
 }
 
@@ -4214,6 +4861,83 @@ export async function ensurePhaseColumnInAll12Sheets(
   };
 }
 
+/**
+ * Ensures Tab 4 ("PD & Diagnostic Data") exists with all 45 standardized headers (A1:AS1)
+ * and sufficient grid columns (>= 52) across all 12 regional Google Sheets without altering existing data rows.
+ */
+export async function ensurePdDiagnosticSchemaInAll12Sheets(
+  accessToken?: string | null,
+  knownSpreadsheetIds: string[] = []
+): Promise<{
+  totalChecked: number;
+  updatedCount: number;
+  alreadyPresentCount: number;
+  failedCount: number;
+}> {
+  const token = getEffectiveGoogleToken(accessToken);
+  const candidateIds = new Set<string>(
+    knownSpreadsheetIds.map(id => (id || '').trim()).filter(Boolean)
+  );
+
+  if (token) {
+    try {
+      const masterMap = await getMasterSpreadsheetsMap(token);
+      Object.values(masterMap.spreadsheets || {}).forEach(id => {
+        if (id && id.trim()) candidateIds.add(id.trim());
+      });
+    } catch (e) {}
+  }
+
+  try {
+    const authHeaders = await getAuthHeadersForApi().catch(() => ({} as Record<string, string>));
+    const res = await fetch('/api/sheets/ensure-pd-diagnostic-schema', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders
+      },
+      body: JSON.stringify({
+        spreadsheetIds: Array.from(candidateIds),
+        token: token || undefined,
+        userEmail: authHeaders['x-pea-user-email'] || undefined
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) {
+      return {
+        totalChecked: data.totalChecked ?? 0,
+        updatedCount: data.updatedCount ?? 0,
+        alreadyPresentCount: data.alreadyPresentCount ?? 0,
+        failedCount: data.failedCount ?? 0
+      };
+    }
+  } catch (e) {}
+
+  if (!token) {
+    return { totalChecked: 0, updatedCount: 0, alreadyPresentCount: 0, failedCount: 0 };
+  }
+
+  let updatedCount = 0;
+  let alreadyPresentCount = 0;
+  let failedCount = 0;
+  for (const spId of Array.from(candidateIds)) {
+    try {
+      const r = await ensurePdDiagnosticsSheetExists(token, spId, false);
+      if (r.created) updatedCount++;
+      else alreadyPresentCount++;
+    } catch (e) {
+      failedCount++;
+    }
+  }
+  return {
+    totalChecked: candidateIds.size,
+    updatedCount,
+    alreadyPresentCount,
+    failedCount
+  };
+}
+
 export interface RegionalSheetScanInfo {
   spreadsheetId: string;
   area: string;
@@ -4495,5 +5219,325 @@ export async function upgradeAll12GoogleSheetsWithPdTab(
     details: statuses
   };
 }
+
+export function extractDriveFileIdsFromAssets(assets: CableAsset[]): string[] {
+  const ids = new Set<string>();
+  const extractFromUrl = (rawUrl?: string | null) => {
+    if (!rawUrl || typeof rawUrl !== 'string') return;
+    const url = rawUrl.trim();
+    if (!url || url.startsWith('data:') || !url.includes('drive.google.com')) return;
+    const patterns = [
+      /\/file\/d\/([a-zA-Z0-9_-]+)/i,
+      /[?&]id=([a-zA-Z0-9_-]+)/i,
+      /\/d\/([a-zA-Z0-9_-]+)/i
+    ];
+    for (const pat of patterns) {
+      const m = url.match(pat);
+      if (m && m[1] && !m[1].startsWith('sample_')) {
+        ids.add(m[1].trim());
+        break;
+      }
+    }
+  };
+
+  for (const a of assets || []) {
+    if (!a) continue;
+    extractFromUrl(a.visualPictureUrl);
+    extractFromUrl(a.thermalImageUrl);
+    extractFromUrl(a.onlinePrpdImageUrl);
+    extractFromUrl(a.offlinePdfUrl);
+    extractFromUrl(a.offlinePdfReportUrl);
+    extractFromUrl(a.pdDiagnostics?.onlinePrpdImageUrl);
+    extractFromUrl(a.pdDiagnostics?.offlinePdfUrl);
+    extractFromUrl(a.pdDiagnostics?.offlinePdfReportUrl);
+    (a.offlineIndividualDefects || []).forEach(d => extractFromUrl(d?.prpdImageUrl));
+    (a.pdDiagnostics?.offlineIndividualDefects || []).forEach(d => extractFromUrl(d?.prpdImageUrl));
+  }
+  return Array.from(ids);
+}
+
+export interface DeleteAssetResult {
+  success: boolean;
+  deletedRowsTotal: number;
+  deletedDriveFoldersCount: number;
+  deletedDriveFilesCount: number;
+  deletedLocalDirsCount: number;
+  warnings: string[];
+}
+
+/**
+ * Permanently erases all rows belonging to `equipmentId` across every tab of the target
+ * Google Sheet(s), AND deletes all Google Drive folders/files (plus local fallback folder)
+ * assigned to that asset.
+ */
+export async function deleteAssetFromSpreadsheetAndDrive(
+  accessToken: string | null | undefined,
+  options: {
+    equipmentId: string;
+    spreadsheetId?: string | null;
+    spreadsheetIds?: string[];
+    area?: string;
+    city?: string;
+    baseAreaFolderId?: string | null;
+    assetRevisions?: CableAsset[];
+    onProgress?: (stepMessage: string, percent: number) => void;
+  }
+): Promise<DeleteAssetResult> {
+  const cleanEqId = String(options.equipmentId || '').trim();
+  if (!cleanEqId) {
+    throw new Error('Equipment ID is required to delete asset.');
+  }
+
+  const effectiveToken = getEffectiveGoogleToken(accessToken);
+  const authHeaders = await getAuthHeadersForApi().catch(() => ({} as Record<string, string>));
+  const warnings: string[] = [];
+
+  const targetSpreadsheetIds = Array.from(
+    new Set(
+      [options.spreadsheetId, ...(options.spreadsheetIds || [])]
+        .map(id => normalizeSpreadsheetId(id))
+        .filter(Boolean)
+    )
+  );
+
+  // 1. Delete all rows matching Equipment ID across all tabs in target Google Sheet(s)
+  let deletedRowsTotal = 0;
+  if (targetSpreadsheetIds.length > 0) {
+    options.onProgress?.('Removing asset records across all Google Sheet tabs...', 30);
+    let serverSheetsSucceeded = false;
+
+    try {
+      const sheetsRes = await fetch('/api/sheets/delete-asset', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders
+        },
+        body: JSON.stringify({
+          spreadsheetId: targetSpreadsheetIds[0],
+          spreadsheetIds: targetSpreadsheetIds,
+          equipmentId: cleanEqId,
+          token: effectiveToken || undefined,
+          userEmail: authHeaders['x-pea-user-email'] || undefined
+        })
+      });
+      const sheetsData = await sheetsRes.json().catch(() => ({}));
+
+      if (sheetsRes.status === 403) {
+        throw new Error(sheetsData?.error || 'Permission denied: only Admin-approved registered accounts can delete assets.');
+      }
+
+      if (sheetsRes.ok && sheetsData?.success) {
+        serverSheetsSucceeded = true;
+        deletedRowsTotal = Number(sheetsData.deletedRowsTotal || 0);
+      } else {
+        warnings.push(sheetsData?.error || `Server Sheets delete returned HTTP ${sheetsRes.status}`);
+      }
+    } catch (err: any) {
+      if (err?.message?.toLowerCase().includes('permission denied')) {
+        throw err;
+      }
+      warnings.push(err?.message || 'Server Sheets delete unavailable');
+    }
+
+    // Fallback: Direct Google Sheets API deletion across all tabs if server proxy could not execute
+    if (!serverSheetsSucceeded) {
+      if (!effectiveToken) {
+        throw new Error(warnings[0] || 'Google Sheets authorization unavailable. Please sign in with Google OAuth or ensure Admin token is active.');
+      }
+
+      const eqLower = cleanEqId.toLowerCase();
+      for (const spId of targetSpreadsheetIds) {
+        const metaRes = await fetchWithBackoff(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}?fields=properties.title,sheets.properties`,
+          { headers: { Authorization: `Bearer ${effectiveToken}` } }
+        );
+        if (!metaRes.ok) {
+          throw new Error(`Failed to access Google Sheet (${metaRes.status})`);
+        }
+        const metaData = await metaRes.json();
+        const sheets: any[] = metaData?.sheets || [];
+        if (sheets.length === 0) continue;
+
+        const rangeParams = sheets
+          .map(s => `ranges=${encodeURIComponent(`'${s.properties.title}'!A1:AZ`)}`)
+          .join('&');
+        const valRes = await fetchWithBackoff(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values:batchGet?${rangeParams}&majorDimension=ROWS`,
+          { headers: { Authorization: `Bearer ${effectiveToken}` } }
+        );
+        if (!valRes.ok) {
+          throw new Error(`Failed to read Google Sheet tabs (${valRes.status})`);
+        }
+        const valData = await valRes.json();
+        const valueRanges: any[] = valData?.valueRanges || [];
+        const requests: any[] = [];
+
+        sheets.forEach((sheetObj: any, tabIdx: number) => {
+          const props = sheetObj?.properties;
+          if (!props || props.sheetId === undefined || props.sheetId === null) return;
+          const lowerTitle = String(props.title || '').toLowerCase().trim();
+          const rows: any[][] = valueRanges[tabIdx]?.values || [];
+          if (rows.length <= 1) return;
+
+          const headerRow = rows[0] || [];
+          let eqColIdx = headerRow.findIndex((h: any) => normalizeHeader(String(h || '')) === 'equipmentid');
+          if (eqColIdx === -1) {
+            eqColIdx = (lowerTitle.includes('general') || lowerTitle === 'sheet1' || tabIdx === 0) ? 32 : 3;
+          }
+
+          const matches: number[] = [];
+          for (let r = 1; r < rows.length; r++) {
+            const val = String(rows[r]?.[eqColIdx] || '').trim().toLowerCase();
+            if (val && val === eqLower) matches.push(r);
+          }
+
+          deletedRowsTotal += matches.length;
+          if (matches.length > 0) {
+            matches.sort((a, b) => b - a);
+            let blockEnd = matches[0] + 1;
+            let blockStart = matches[0];
+            for (let k = 1; k < matches.length; k++) {
+              const idx = matches[k];
+              if (idx === blockStart - 1) {
+                blockStart = idx;
+              } else {
+                requests.push({
+                  deleteDimension: {
+                    range: { sheetId: props.sheetId, dimension: 'ROWS', startIndex: blockStart, endIndex: blockEnd }
+                  }
+                });
+                blockStart = idx;
+                blockEnd = idx + 1;
+              }
+            }
+            requests.push({
+              deleteDimension: {
+                range: { sheetId: props.sheetId, dimension: 'ROWS', startIndex: blockStart, endIndex: blockEnd }
+              }
+            });
+          }
+        });
+
+        if (requests.length > 0) {
+          const batchRes = await fetchWithBackoff(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${effectiveToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({ requests })
+            }
+          );
+          if (!batchRes.ok) {
+            const errBody = await batchRes.json().catch(() => ({}));
+            throw new Error(errBody?.error?.message || `Failed to delete rows in Google Sheet (${batchRes.status})`);
+          }
+        }
+      }
+      warnings.length = 0; // direct Sheets fallback succeeded cleanly
+    }
+  } else {
+    warnings.push('No regional Google Sheet ID configured for this asset area.');
+  }
+
+  // 2. Delete all assigned Google Drive folders & media files (+ local fallback folder)
+  options.onProgress?.('Deleting Google Drive asset folders and attachments...', 65);
+  const driveFileIds = extractDriveFileIdsFromAssets(options.assetRevisions || []);
+  let deletedDriveFoldersCount = 0;
+  let deletedDriveFilesCount = 0;
+  let deletedLocalDirsCount = 0;
+
+  try {
+    const driveRes = await fetch('/api/drive/delete-asset-folders', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders
+      },
+      body: JSON.stringify({
+        equipmentId: cleanEqId,
+        area: options.area || '',
+        city: options.city || '',
+        baseAreaFolderId: options.baseAreaFolderId || undefined,
+        driveFileIds,
+        clientToken: effectiveToken || undefined,
+        userEmail: authHeaders['x-pea-user-email'] || undefined
+      })
+    });
+    const driveData = await driveRes.json().catch(() => ({}));
+    if (driveRes.ok && driveData?.success) {
+      deletedDriveFoldersCount = Number(driveData.deletedDriveFoldersCount || 0);
+      deletedDriveFilesCount = Number(driveData.deletedDriveFilesCount || 0);
+      deletedLocalDirsCount = Number(driveData.deletedLocalDirsCount || 0);
+      if (Array.isArray(driveData.warnings) && driveData.warnings.length > 0) {
+        warnings.push(...driveData.warnings);
+      }
+    } else if (driveData?.error) {
+      warnings.push(driveData.error);
+    }
+  } catch (driveErr: any) {
+    warnings.push(driveErr?.message || 'Drive folder cleanup endpoint unreachable.');
+  }
+
+  // Clear client Drive folder hierarchy cache entries referencing this equipment ID
+  const sanitizedEqId = cleanEqId.replace(/[<>:"/\\|?*]/g, '_');
+  for (const key of Object.keys(driveFolderHierarchyCache)) {
+    if (key.toLowerCase().includes(sanitizedEqId.toLowerCase()) || key.toLowerCase().includes(cleanEqId.toLowerCase())) {
+      delete driveFolderHierarchyCache[key];
+    }
+  }
+
+  // Client direct Drive fallback if server found 0 folders or reported warnings while an OAuth token exists
+  if (effectiveToken && sanitizedEqId.length >= 4 && (deletedDriveFoldersCount === 0 || warnings.length > 0)) {
+    try {
+      const q = encodeURIComponent(
+        `name = '${escapeDriveQueryValue(sanitizedEqId)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+      );
+      const searchRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=50&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+        { headers: { Authorization: `Bearer ${effectiveToken}` } }
+      );
+      if (searchRes.ok) {
+        const sData = await searchRes.json().catch(() => ({}));
+        for (const f of sData?.files || []) {
+          if (!f?.id || (options.baseAreaFolderId && f.id === options.baseAreaFolderId)) continue;
+          const delRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.id)}?supportsAllDrives=true`,
+            { method: 'DELETE', headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          if (delRes.ok) {
+            deletedDriveFoldersCount++;
+          } else if (delRes.status === 403) {
+            const patchRes = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.id)}?supportsAllDrives=true`,
+              {
+                method: 'PATCH',
+                headers: {
+                  Authorization: `Bearer ${effectiveToken}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ trashed: true })
+              }
+            );
+            if (patchRes.ok) deletedDriveFoldersCount++;
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  return {
+    success: true,
+    deletedRowsTotal,
+    deletedDriveFoldersCount,
+    deletedDriveFilesCount,
+    deletedLocalDirsCount,
+    warnings
+  };
+}
+
 
 

@@ -285,7 +285,7 @@ export default function DiagnosticEditModal({
               'PD & Diagnostic Data',
               rowIndices.pdRowIndex,
               updatedPdDiag,
-              'A:AQ'
+              'A:AS'
             );
           } else {
             await appendPdDiagnosticRow(

@@ -9,7 +9,8 @@ import {
   EquipmentType, 
   LocationType, 
   PDResultType, 
-  TanDeltaResult 
+  TanDeltaResult,
+  PDDiagnosticInformation
 } from '../types';
 import { 
   PEA_AREAS, 
@@ -35,10 +36,12 @@ import {
   appendGeneralRow, 
   appendEngineeringRow, 
   appendVisualRow,
+  upsertPdDiagnosticRow,
   fetchSheetsRowIndices,
   uploadImageToDrive,
   getMasterSpreadsheetsMap,
-  getEffectiveGoogleToken
+  getEffectiveGoogleToken,
+  deleteAssetFromSpreadsheetAndDrive
 } from '../utils/googleSheets';
 import { getSectorSpreadsheet, saveSectorSpreadsheet, saveCentralAssetsCache, sendAdminNotification } from '../utils/firestore';
 import { canUserUploadOrEdit } from '../utils/userManagement';
@@ -81,7 +84,9 @@ import {
   FileSpreadsheet,
   Copy,
   ShieldCheck,
-  ZoomIn
+  ZoomIn,
+  Trash2,
+  AlertTriangle
 } from 'lucide-react';
 import { AssetQRCodeModal, QRScannerModal } from './AssetQRCodeModal';
 import WizardTelemetryOverview from './diagnostics/WizardTelemetryOverview';
@@ -758,6 +763,8 @@ export default function AssetRecord({
   // --- Popup Modals State ---
   const [showNoEquipmentPopup, setShowNoEquipmentPopup] = useState<boolean>(false);
   const [showSaveChoiceModal, setShowSaveChoiceModal] = useState<boolean>(false);
+  const [showDeleteConfirmModal, setShowDeleteConfirmModal] = useState<boolean>(false);
+  const [deletingAsset, setDeletingAsset] = useState<boolean>(false);
   const [showDiagnosticEditModal, setShowDiagnosticEditModal] = useState<boolean>(false);
   const [diagnosticEditSection, setDiagnosticEditSection] = useState<'online_prpd' | 'offline_pd' | 'all'>('all');
 
@@ -1202,14 +1209,31 @@ export default function AssetRecord({
     setSaving(true);
     setShowSaveChoiceModal(false);
     setSyncStatus('Resolving database connection for the asset\'s area...');
+    setProgressModal({
+      isOpen: true,
+      title: 'Overwriting Asset Record',
+      stepMessage: 'Resolving regional Google Sheet and Drive folder connections...',
+      percent: 10,
+      isError: false,
+      isComplete: false
+    });
+
+    const parseNumericInput = (raw: string, fallback: number): number => {
+      const cleaned = String(raw ?? '').trim();
+      if (!cleaned) return fallback;
+      const parsed = parseFloat(cleaned);
+      return isNaN(parsed) ? fallback : parsed;
+    };
 
     try {
       const activeToken = getEffectiveGoogleToken(googleToken);
-      // Resolve correct spreadsheet and folder based on asset's area
       const { spreadsheetId: targetSpreadsheetId, folderId: targetFolderId } = await resolveAssetSpreadsheet(selectedAsset);
 
+      if (!targetSpreadsheetId) {
+        throw new Error(`Could not resolve target Google Spreadsheet ID for asset ${selectedAsset.equipmentId}. Please verify Admin Google Sheet configuration.`);
+      }
+
       const timestamp = getBangkokTimestamp();
-      
       let finalVisualUrl = editVisualUrl;
       let finalThermalUrl = editThermalUrl;
 
@@ -1222,6 +1246,7 @@ export default function AssetRecord({
       // 1. Photo uploads to Google Drive (Area -> City -> Equipment ID) or server fallback
       if (visualFile) {
         setSyncStatus('Uploading new general photos (Area → City → Asset folder)...');
+        setProgressModal(prev => ({ ...prev, percent: 25, stepMessage: 'Uploading visual inspection photo...' }));
         try {
           finalVisualUrl = await uploadImageToDrive(activeToken, targetFolderId || '', visualFile, uploadHierarchy);
         } catch (uploadErr: any) {
@@ -1235,6 +1260,7 @@ export default function AssetRecord({
 
       if (thermalFile) {
         setSyncStatus('Uploading new thermographic snaps (Area → City → Asset folder)...');
+        setProgressModal(prev => ({ ...prev, percent: 35, stepMessage: 'Uploading thermal thermogram scan...' }));
         try {
           finalThermalUrl = await uploadImageToDrive(activeToken, targetFolderId || '', thermalFile, uploadHierarchy);
         } catch (uploadErr: any) {
@@ -1246,15 +1272,24 @@ export default function AssetRecord({
         finalThermalUrl = thermalPreview;
       }
 
-      // 2. Fetch row indexes from sheets
       const finalPeaNumber = (editPeaNumber || '').trim();
       const finalAssetNumber = (editAssetNumber || '').trim();
       const finalAdsNumber = (editAdsNumber || '').trim();
       const updatedEquipmentId = selectedAsset.equipmentId;
 
+      const parsedLoadCurrent = parseNumericInput(editLoadCurrent, 120);
+      const parsedSheathCurrent = parseNumericInput(editSheathCurrent, 8);
+      const parsedTemp = parseNumericInput(editTemp, 35);
+      const parsedDischarge = parseNumericInput(editDischarge, 5);
+      const parsedOnlinePdAmp = parseNumericInput(editOnlinePdAmplitude, 0);
+      const parsedInsulation = parseNumericInput(editInsulation, 15.0);
+      const parsedLat = parseNumericInput(editLat, 13.7563);
+      const parsedLng = parseNumericInput(editLng, 100.5018);
+
       // Construct complete updated asset object
       const updatedAsset: CableAsset = {
         ...selectedAsset,
+        spreadsheetId: targetSpreadsheetId,
         timestamp,
         operatorName: user.name,
         voltageLevel: editVoltage,
@@ -1265,7 +1300,7 @@ export default function AssetRecord({
         locationType: editLocationType,
         substationName: editSubstation || 'Main Station',
         landmark: editLandmark || 'No landmarks',
-        gps: { lat: parseFloat(editLat) || 13.7563, lng: parseFloat(editLng) || 100.5018 },
+        gps: { lat: parsedLat, lng: parsedLng },
         yearOfRegistration: editRegYear,
         peaNumber: finalPeaNumber,
         assetNumber: finalAssetNumber,
@@ -1286,13 +1321,13 @@ export default function AssetRecord({
         workOrder: editWorkOrder,
         size: editSize,
         assetValue: editAssetValue,
-        loadCurrent: parseFloat(editLoadCurrent) || 120,
-        sheathCurrent: parseFloat(editSheathCurrent) || 8,
-        surfaceTemperature: parseFloat(editTemp) || 35,
-        externalDischarge: parseFloat(editDischarge) || 5,
+        loadCurrent: parsedLoadCurrent,
+        sheathCurrent: parsedSheathCurrent,
+        surfaceTemperature: parsedTemp,
+        externalDischarge: parsedDischarge,
         pdResult: editPdResult,
-        onlinePdAmplitude: parseFloat(editOnlinePdAmplitude) || 0,
-        insulationResistance: parseFloat(editInsulation) || 15.0,
+        onlinePdAmplitude: parsedOnlinePdAmp,
+        insulationResistance: parsedInsulation,
         tanDelta: editTanDelta,
         visualPictureUrl: finalVisualUrl || visualPreview,
         thermalImageUrl: finalThermalUrl || thermalPreview,
@@ -1303,69 +1338,142 @@ export default function AssetRecord({
       // Compute dynamic health metrics
       const { score, status } = calculateHealth({
         equipmentId: updatedAsset.equipmentId,
-        surfaceTemperature: updatedAsset.surfaceTemperature || 35,
-        externalDischarge: updatedAsset.externalDischarge || 0,
-        insulationResistance: updatedAsset.insulationResistance || 15.0,
-        loadCurrent: updatedAsset.loadCurrent || 120,
-        sheathCurrent: updatedAsset.sheathCurrent || 8,
+        surfaceTemperature: updatedAsset.surfaceTemperature ?? 35,
+        externalDischarge: updatedAsset.externalDischarge ?? 0,
+        insulationResistance: updatedAsset.insulationResistance ?? 15.0,
+        loadCurrent: updatedAsset.loadCurrent ?? 120,
+        sheathCurrent: updatedAsset.sheathCurrent ?? 8,
         pdResult: updatedAsset.pdResult || 'None',
         tanDelta: updatedAsset.tanDelta || 'No record'
       });
       updatedAsset.healthScore = score;
       updatedAsset.healthStatus = status;
 
-      if (targetSpreadsheetId) {
-        setSyncStatus('Locating asset coordinates in Google Sheets...');
-        const { genRowIndex, engRowIndex, visRowIndex } = await fetchSheetsRowIndices(
+      // 2. Locate exact rows by Equipment ID + timestamp/record number in live Google Sheets
+      setSyncStatus('Locating asset coordinates in Google Sheets...');
+      setProgressModal(prev => ({ ...prev, percent: 50, stepMessage: 'Locating target rows in Google Sheets...' }));
+      const resolved = await fetchSheetsRowIndices(
+        activeToken,
+        targetSpreadsheetId,
+        selectedAsset.equipmentId,
+        selectedAsset.number,
+        selectedAsset.timestamp
+      );
+
+      if (!resolved.fetchSucceeded) {
+        throw new Error(`Unable to read Google Sheet "${targetSpreadsheetId}" to locate row indices for ${selectedAsset.equipmentId}. Please check Google Sheets authorization.`);
+      }
+
+      setSyncStatus('Updating Google Sheets database records...');
+      setProgressModal(prev => ({ ...prev, percent: 65, stepMessage: `Writing General Information (${resolved.genTitle})...` }));
+
+      const genPayload: Record<string, any> = {
+        number: resolved.genRowNumber ?? selectedAsset.number ?? 1,
+        timestamp,
+        operatorName: user.name,
+        voltageLevel: editVoltage,
+        city: editCity,
+        equipmentType: editEqType,
+        manufacturer: editManufacturer || 'Prysmian Group',
+        country: editCountry || 'Thailand',
+        locationType: editLocationType,
+        substationName: editSubstation || 'Main Station',
+        landmark: editLandmark || 'No landmarks',
+        gps: `${parsedLat}, ${parsedLng}`,
+        yearOfRegistration: editRegYear,
+        peaNumber: finalPeaNumber,
+        assetNumber: finalAssetNumber,
+        adsNumber: finalAdsNumber,
+        productionMonth: editProductionMonth || 'N/A',
+        installationDate: editInstallationDate || 'N/A',
+        wbs: editWbs || 'N/A',
+        businessType: editBusinessType || 'N/A',
+        costCenter: editCostCenter || 'N/A',
+        gistag: editGistag || 'N/A',
+        class: editClass || 'N/A',
+        contractNumber: editContractNumber || 'N/A',
+        feeder: editFeeder || 'N/A',
+        substationId: editSubstationId || 'N/A',
+        operateId: editOperateId || 'N/A',
+        serialNumber: editSerialNumber || 'N/A',
+        model: editModel || 'N/A',
+        workOrder: editWorkOrder || 'N/A',
+        size: editSize || 'N/A',
+        assetValue: editAssetValue || 'N/A',
+        equipmentId: updatedEquipmentId,
+        qrDocument: (editQrDocument || '').trim(),
+        phase: (editPhase || '').trim()
+      };
+
+      const engPayload: Record<string, any> = {
+        number: resolved.engRowNumber ?? resolved.genRowNumber ?? selectedAsset.number ?? 1,
+        timestamp,
+        operatorName: user.name,
+        equipmentId: updatedEquipmentId,
+        loadCurrent: parsedLoadCurrent,
+        sheathCurrent: parsedSheathCurrent,
+        surfaceTemperature: parsedTemp,
+        externalDischarge: parsedDischarge,
+        pdResult: editPdResult,
+        onlinePdAmplitude: parsedOnlinePdAmp,
+        insulationResistance: parsedInsulation,
+        tanDelta: editTanDelta
+      };
+
+      const visPayload: Record<string, any> = {
+        number: resolved.visRowNumber ?? resolved.genRowNumber ?? selectedAsset.number ?? 1,
+        timestamp,
+        operatorName: user.name,
+        equipmentId: updatedEquipmentId,
+        visualPictureUrl: finalVisualUrl || '',
+        thermalImageUrl: finalThermalUrl || ''
+      };
+
+      if (resolved.genRowIndex !== -1) {
+        await updateSheetRow(
           activeToken,
           targetSpreadsheetId,
-          selectedAsset.equipmentId,
-          selectedAsset.number
+          resolved.genTitle,
+          resolved.genRowIndex,
+          genPayload,
+          'A:AI',
+          resolved.genHeaders,
+          resolved.genExistingRow
         );
+      } else {
+        await appendGeneralRow(activeToken, targetSpreadsheetId, genPayload, { skipTab4Sync: resolved.pdRowIndex !== -1 });
+      }
 
-        if (genRowIndex !== -1) {
-          setSyncStatus('Updating Google Sheets database records...');
+      setProgressModal(prev => ({ ...prev, percent: 78, stepMessage: `Writing Engineering Information (${resolved.engTitle})...` }));
+      if (resolved.engRowIndex !== -1) {
+        await updateSheetRow(
+          activeToken,
+          targetSpreadsheetId,
+          resolved.engTitle,
+          resolved.engRowIndex,
+          engPayload,
+          'A:L',
+          resolved.engHeaders,
+          resolved.engExistingRow
+        );
+      } else {
+        await appendEngineeringRow(activeToken, targetSpreadsheetId, engPayload);
+      }
 
-          const generalRow = [
-            selectedAsset.number, timestamp, user.name, editVoltage, editCity, editEqType,
-            editManufacturer || 'Prysmian Group', editCountry || 'Thailand', editLocationType,
-            editSubstation || 'Main Station', editLandmark || 'No landmarks',
-            `${editLat || '13.7563'}, ${editLng || '100.5018'}`, editRegYear,
-            finalPeaNumber, finalAssetNumber, finalAdsNumber,
-            editProductionMonth || 'N/A', editInstallationDate || 'N/A', editWbs || 'N/A', editBusinessType || 'N/A',
-            editCostCenter || 'N/A', editGistag || 'N/A', editClass || 'N/A', editContractNumber || 'N/A',
-            editFeeder || 'N/A', editSubstationId || 'N/A', editOperateId || 'N/A', editSerialNumber || 'N/A',
-            editModel || 'N/A', editWorkOrder || 'N/A', editSize || 'N/A', editAssetValue || 'N/A',
-            updatedEquipmentId, (editQrDocument || '').trim(), (editPhase || '').trim()
-          ];
-
-          const engineeringRow = [
-            selectedAsset.number, timestamp, user.name, updatedEquipmentId,
-            parseFloat(editLoadCurrent) || 120, parseFloat(editSheathCurrent) || 8,
-            parseFloat(editTemp) || 35, parseFloat(editDischarge) || 5, editPdResult,
-            parseFloat(editOnlinePdAmplitude) || 0,
-            parseFloat(editInsulation) || 15.0, editTanDelta
-          ];
-
-          const visualRow = [
-            selectedAsset.number, timestamp, user.name, updatedEquipmentId,
-            finalVisualUrl, finalThermalUrl
-          ];
-
-          await updateSheetRow(activeToken, targetSpreadsheetId, 'General Information', genRowIndex, generalRow, 'A:AI');
-          if (engRowIndex !== -1) {
-            await updateSheetRow(activeToken, targetSpreadsheetId, 'Engineering Information', engRowIndex, engineeringRow, 'A:L');
-          } else {
-            await appendEngineeringRow(activeToken, targetSpreadsheetId, engineeringRow);
-          }
-          if (visRowIndex !== -1) {
-            await updateSheetRow(activeToken, targetSpreadsheetId, 'Visual & Thermal Images', visRowIndex, visualRow, 'A:F');
-          } else {
-            await appendVisualRow(activeToken, targetSpreadsheetId, visualRow);
-          }
-        } else {
-          console.warn(`Asset ${selectedAsset.equipmentId} not found by index in ${targetSpreadsheetId}, attempting append.`);
-        }
+      setProgressModal(prev => ({ ...prev, percent: 88, stepMessage: `Writing Visual & Thermal Images (${resolved.visTitle})...` }));
+      if (resolved.visRowIndex !== -1) {
+        await updateSheetRow(
+          activeToken,
+          targetSpreadsheetId,
+          resolved.visTitle,
+          resolved.visRowIndex,
+          visPayload,
+          'A:F',
+          resolved.visHeaders,
+          resolved.visExistingRow
+        );
+      } else {
+        await appendVisualRow(activeToken, targetSpreadsheetId, visPayload);
       }
 
       // Set update metadata
@@ -1394,7 +1502,6 @@ export default function AssetRecord({
           city: updatedAsset.city
         });
 
-        // Send real-time notification to Firestore for Admin notification bar
         await sendAdminNotification({
           type: 'edit',
           title: 'Asset Record Edited',
@@ -1410,8 +1517,8 @@ export default function AssetRecord({
         console.warn("Audit activity log recording note:", logErr);
       }
 
-      // ALWAYS update local React state, Firestore central cache, and local storage backups
-      // Only replace the targeted latest revision row so historical inspection revisions remain intact
+      // Update local React state, Firestore central cache, and local storage backups
+      setProgressModal(prev => ({ ...prev, percent: 95, stepMessage: 'Syncing updated record to local and central cache...' }));
       const currentList = allAssets && allAssets.length > 0 ? allAssets : latestAssets;
       const eqCount = currentList.filter(a => a.equipmentId === updatedAsset.equipmentId).length;
       const updatedAllAssets = currentList.map(a => {
@@ -1439,14 +1546,32 @@ export default function AssetRecord({
         onRefresh();
       }
 
-      setSyncStatus('Changes saved successfully!');
+      setSyncStatus('Changes saved to Google Sheets successfully!');
+      setProgressModal({
+        isOpen: true,
+        title: 'Asset Changes Saved',
+        stepMessage: `Overwrote latest record for ${selectedAsset.equipmentId} in Google Sheets! (100%)`,
+        percent: 100,
+        isError: false,
+        isComplete: true
+      });
       setTimeout(() => {
         setSyncStatus('');
         setIsEditing(false);
       }, 1000);
 
     } catch (err: any) {
-      alert(`Overwrite Error: ${err.message || 'Could not sync updates.'}`);
+      console.error('[Overwrite Asset Error]:', err);
+      setSyncStatus('');
+      setProgressModal({
+        isOpen: true,
+        title: 'Overwrite Sync Error',
+        stepMessage: 'Failed to save asset edits to Google Sheets.',
+        percent: 0,
+        isError: true,
+        errorMessage: err?.message || 'Could not sync updates to Google Sheets.',
+        isComplete: false
+      });
     } finally {
       setSaving(false);
     }
@@ -1640,16 +1765,36 @@ export default function AssetRecord({
       combinedAsset.healthScore = score;
       combinedAsset.healthStatus = status;
 
+      const pdDiagRecord: PDDiagnosticInformation = {
+        ...(selectedAsset.pdDiagnostics || {}),
+        number: rowNum,
+        timestamp,
+        operatorName: user.name || 'Operator',
+        equipmentId: updatedEquipmentId,
+        peaNumber: finalPeaNumber,
+        voltageLevel: editVoltage,
+        city: editCity,
+        equipmentType: editEqType,
+        locationType: editLocationType,
+        substation: editSubstation || 'Main Station'
+      };
+      if (selectedAsset.pdDiagnostics) {
+        combinedAsset.pdDiagnostics = pdDiagRecord;
+      }
+
       if (targetSpreadsheetId) {
         setSyncStatus('Adding new log entry rows to Google Sheets...');
         setProgressModal(prev => ({ ...prev, percent: 65, stepMessage: 'Writing General Information row to Google Sheets...' }));
-        await appendGeneralRow(activeToken, targetSpreadsheetId, generalRow);
+        await appendGeneralRow(activeToken, targetSpreadsheetId, generalRow, { skipTab4Sync: true });
 
         setProgressModal(prev => ({ ...prev, percent: 80, stepMessage: 'Writing Engineering Parameters row to Google Sheets...' }));
         await appendEngineeringRow(activeToken, targetSpreadsheetId, engineeringRow);
 
         setProgressModal(prev => ({ ...prev, percent: 90, stepMessage: 'Writing Visual & Thermal image references...' }));
         await appendVisualRow(activeToken, targetSpreadsheetId, visualRow);
+
+        setProgressModal(prev => ({ ...prev, percent: 94, stepMessage: 'Writing PD & Diagnostic Data row to Google Sheets...' }));
+        await upsertPdDiagnosticRow(activeToken, targetSpreadsheetId, pdDiagRecord);
       }
 
       // ALWAYS update local React state, Firestore central cache, and local storage backups
@@ -1700,6 +1845,167 @@ export default function AssetRecord({
       });
     } finally {
       setSaving(false);
+    }
+  };
+
+  // Execution: Permanently Delete Asset across all Google Sheet tabs, Google Drive folders, and caches
+  const handleConfirmDeleteAsset = async () => {
+    if (!selectedAsset || deletingAsset) return;
+    const targetAsset = selectedAsset;
+    const targetEqId = (targetAsset.equipmentId || '').trim();
+    if (!targetEqId) return;
+
+    setShowDeleteConfirmModal(false);
+    setDeletingAsset(true);
+    setSyncStatus(`Deleting ${targetEqId} from database and Drive folders...`);
+    setProgressModal({
+      isOpen: true,
+      title: 'Deleting Asset & Folders',
+      stepMessage: 'Resolving regional Google Sheet and Drive folder connections...',
+      percent: 15,
+      isError: false,
+      isComplete: false
+    });
+
+    try {
+      const activeToken = getEffectiveGoogleToken(googleToken);
+      const { spreadsheetId: targetSpreadsheetId, folderId: targetFolderId } = await resolveAssetSpreadsheet(targetAsset);
+      const assetArea = getAssetArea(targetAsset) || deriveAssetArea(targetAsset);
+      const eqLower = targetEqId.toLowerCase();
+      const assetRevisions = (allAssets || []).filter(
+        a => (a.equipmentId || '').trim().toLowerCase() === eqLower
+      );
+
+      const deleteOutcome = await deleteAssetFromSpreadsheetAndDrive(activeToken, {
+        equipmentId: targetEqId,
+        spreadsheetId: targetSpreadsheetId,
+        area: assetArea,
+        city: targetAsset.city || '',
+        baseAreaFolderId: targetFolderId,
+        assetRevisions: assetRevisions.length > 0 ? assetRevisions : [targetAsset],
+        onProgress: (stepMessage, percent) => {
+          setSyncStatus(stepMessage);
+          setProgressModal(prev => ({ ...prev, stepMessage, percent }));
+        }
+      });
+
+      setProgressModal(prev => ({
+        ...prev,
+        percent: 85,
+        stepMessage: 'Cleaning portal cache and activity logs...'
+      }));
+
+      const timestamp = getBangkokTimestamp();
+      const remainingAssets = (allAssets || []).filter(
+        a => (a.equipmentId || '').trim().toLowerCase() !== eqLower
+      );
+      setAllAssets(remainingAssets);
+
+      try {
+        await saveCentralAssetsCache(remainingAssets, true);
+      } catch (cacheErr) {
+        console.warn('Firestore central cache delete sync note:', cacheErr);
+      }
+
+      for (const lsKey of ['pea_central_assets_backup', 'registered_assets', 'local_cable_assets']) {
+        try {
+          const raw = localStorage.getItem(lsKey);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              const filtered = parsed.filter(
+                (item: any) => String(item?.equipmentId || '').trim().toLowerCase() !== eqLower
+              );
+              safeSetLocalStorage(lsKey, JSON.stringify(filtered));
+              continue;
+            }
+          }
+          safeSetLocalStorage(lsKey, JSON.stringify(remainingAssets));
+        } catch (e) {
+          safeSetLocalStorage(lsKey, JSON.stringify(remainingAssets));
+        }
+      }
+
+      try {
+        await logAssetActivity({
+          type: 'deletion',
+          source: 'asset_record',
+          equipmentId: targetEqId,
+          equipmentType: targetAsset.equipmentType || 'Underground Cable',
+          voltageLevel: targetAsset.voltageLevel ? `${targetAsset.voltageLevel} kV` : '115 kV',
+          area: assetArea,
+          operatorName: user.name || 'PEA Operator',
+          userEmail: user.email,
+          timestamp,
+          details: `Deleted asset ${targetEqId} (${deleteOutcome.deletedRowsTotal} sheet rows, ${deleteOutcome.deletedDriveFoldersCount} Drive folders) by ${user.name}`,
+          gps: targetAsset.gps,
+          substationName: targetAsset.substationName,
+          landmark: targetAsset.landmark,
+          city: targetAsset.city
+        });
+
+        await sendAdminNotification({
+          type: 'deletion',
+          title: 'Asset Deleted',
+          message: `User ${user.name} permanently deleted asset ${targetEqId} (${assetArea}) from Google Sheets and Drive folders.`,
+          equipmentId: targetEqId,
+          operatorName: user.name,
+          userEmail: user.email,
+          timestamp,
+          details: `Removed ${deleteOutcome.deletedRowsTotal} sheet row(s), ${deleteOutcome.deletedDriveFoldersCount} Drive folder(s), and ${deleteOutcome.deletedDriveFilesCount} file(s).`,
+          area: assetArea
+        });
+      } catch (logErr) {
+        console.warn('Audit log / notification warning after delete:', logErr);
+      }
+
+      setSelectedAsset(null);
+      setIsEditing(false);
+      setAiRecommendation('');
+      if (
+        searchValue.trim() &&
+        (searchValue.trim().toLowerCase() === eqLower ||
+          (targetAsset.peaNumber && searchValue.trim().toLowerCase() === targetAsset.peaNumber.trim().toLowerCase()))
+      ) {
+        setSearchValue('');
+      }
+      onClearInspectMode?.();
+
+      if (onRefresh) {
+        await Promise.resolve(onRefresh()).catch(err => console.warn('Refresh after delete warning:', err));
+      }
+
+      const folderTotal = deleteOutcome.deletedDriveFoldersCount + deleteOutcome.deletedLocalDirsCount;
+      const summaryParts = [
+        `${deleteOutcome.deletedRowsTotal} sheet row(s)`,
+        `${folderTotal} folder(s)`,
+        deleteOutcome.deletedDriveFilesCount > 0 ? `${deleteOutcome.deletedDriveFilesCount} file(s)` : ''
+      ].filter(Boolean);
+
+      setSyncStatus(`Deleted ${targetEqId} successfully.`);
+      setProgressModal({
+        isOpen: true,
+        title: 'Asset Deleted Successfully',
+        stepMessage: `Erased ${summaryParts.join(', ')} for ${targetEqId}.${
+          deleteOutcome.warnings.length > 0 ? ` Note: ${deleteOutcome.warnings[0]}` : ''
+        }`,
+        percent: 100,
+        isError: false,
+        isComplete: true
+      });
+    } catch (err: any) {
+      setSyncStatus('');
+      setProgressModal({
+        isOpen: true,
+        title: 'Delete Asset Failed',
+        stepMessage: 'Could not complete asset deletion.',
+        percent: 0,
+        isError: true,
+        errorMessage: err?.message || 'Failed to delete asset from Google Sheets and Drive.',
+        isComplete: false
+      });
+    } finally {
+      setDeletingAsset(false);
     }
   };
 
@@ -3087,7 +3393,19 @@ export default function AssetRecord({
               )}
 
               {/* Card Footer Actions */}
-              <div className="border-t border-gray-100 pt-5 flex justify-end gap-3 mt-4">
+              <div className="border-t border-gray-100 pt-5 flex flex-wrap justify-end gap-3 mt-4">
+                {!isEditing && canUserUploadOrEdit(user) && (
+                  <button
+                    type="button"
+                    id="delete-asset-btn"
+                    onClick={() => setShowDeleteConfirmModal(true)}
+                    disabled={deletingAsset || saving}
+                    className="bg-red-600 hover:bg-red-700 text-white px-5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer shadow-md disabled:bg-red-600/50 animate-fadeIn"
+                  >
+                    {deletingAsset ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
+                    Delete Asset
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -3316,6 +3634,9 @@ export default function AssetRecord({
 
       {/* --- MODAL 2: SAVE CHOICE MODAL DIALOG --- */}
       {showSaveChoiceDialog()}
+
+      {/* --- MODAL 2B: DELETE ASSET CONFIRMATION DIALOG --- */}
+      {showDeleteConfirmDialog()}
 
       {/* --- MODAL 3: QR CODE TAG MODAL --- */}
       {showQRModal && qrAsset && (
@@ -3577,6 +3898,91 @@ export default function AssetRecord({
               className="bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer"
             >
               Cancel
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Modal 2B helper function: Delete Asset Confirmation
+  function showDeleteConfirmDialog() {
+    if (!showDeleteConfirmModal || !selectedAsset) return null;
+    const revCount = Math.max(1, selectedAssetHistory.length);
+    return (
+      <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4 backdrop-blur-xs animate-fade-in">
+        <div className="bg-white rounded-2xl border border-red-100 shadow-2xl max-w-md w-full p-6 space-y-5">
+          <div className="flex justify-between items-start">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-xs font-black text-red-700 uppercase tracking-wider">
+                  Delete Asset Permanently
+                </h3>
+                <p className="text-[11px] text-gray-500 font-medium">
+                  This action cannot be undone.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowDeleteConfirmModal(false)}
+              className="text-gray-400 hover:text-gray-600 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="bg-red-50/70 border border-red-200/80 rounded-xl p-3.5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-bold text-gray-600">Equipment ID</span>
+              <span className="font-mono font-black text-gray-900">{selectedAsset.equipmentId}</span>
+            </div>
+            {selectedAsset.peaNumber && (
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-gray-600">PEA Number</span>
+                <span className="font-mono font-semibold text-gray-800">{selectedAsset.peaNumber}</span>
+              </div>
+            )}
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-bold text-gray-600">Area / City</span>
+              <span className="font-semibold text-gray-800">
+                {getAssetArea(selectedAsset)} · {selectedAsset.city || 'Unassigned'}
+              </span>
+            </div>
+          </div>
+
+          <div className="text-xs text-gray-600 leading-relaxed space-y-2">
+            <p className="font-semibold text-gray-800">Confirming deletion will permanently erase:</p>
+            <ul className="list-disc pl-4 space-y-1 text-[11px] text-gray-600">
+              <li>
+                All <strong>{revCount}</strong> record revision(s) for <strong>{selectedAsset.equipmentId}</strong> across every tab of the regional Google Sheet (<em>General Information</em>, <em>Engineering Information</em>, <em>Visual &amp; Thermal Images</em>, and <em>PD &amp; Diagnostic Data</em>).
+              </li>
+              <li>
+                All Google Drive folders, timestamped subfolders, uploaded images, and PDF reports assigned to <strong>{selectedAsset.equipmentId}</strong>.
+              </li>
+            </ul>
+          </div>
+
+          <div className="flex justify-end gap-2.5 pt-2 border-t border-gray-100">
+            <button
+              type="button"
+              onClick={() => setShowDeleteConfirmModal(false)}
+              className="bg-gray-100 hover:bg-gray-200 text-gray-700 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              id="confirm-delete-asset-btn"
+              onClick={handleConfirmDeleteAsset}
+              disabled={deletingAsset}
+              className="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 shadow-md cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Delete Asset Permanently
             </button>
           </div>
         </div>

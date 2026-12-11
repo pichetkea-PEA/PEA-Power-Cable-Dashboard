@@ -248,9 +248,11 @@ export interface CableAsset extends GeneralInformation {
 
   // Joined PD & Diagnostic Data (Online PRPD & Offline PDF Report)
   onlinePrpdImageUrl?: string;
+  onlinePrpdChannel?: string;
   onlinePrpdPhase?: string;
   onlinePrpdAmplitude?: number;
   onlinePrpdPeakCharge?: number;
+  onlinePrpdAvgAmplitude?: number;
   onlinePrpdRepetitionRate?: number;
   onlinePrpdPulseRate?: number;
   onlinePrpdPhaseRange?: string;
@@ -309,7 +311,7 @@ export interface CableAsset extends GeneralInformation {
 
 export interface AdminNotification {
   id: string;
-  type: 'registration' | 'edit' | 'submit_log';
+  type: 'registration' | 'edit' | 'submit_log' | 'deletion';
   title: string;
   message: string;
   equipmentId: string;

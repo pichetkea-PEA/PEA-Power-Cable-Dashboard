@@ -15,7 +15,7 @@ import {
   clearAllNotifications
 } from "./utils/firestore";
 import { collection, doc, getDocFromServer, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
-import { fetchSheetsData, autoDiscoverAndSync, createSheetsTemplate, migrateAll12GoogleSheetsEquipmentIds, scanRegionalSheetsAssetCounts, syncAll12SheetsTab4FromTab1, getEffectiveGoogleToken, ensureManagersHaveEditorAccess, ensurePhaseColumnInAll12Sheets } from './utils/googleSheets';
+import { fetchSheetsData, autoDiscoverAndSync, createSheetsTemplate, migrateAll12GoogleSheetsEquipmentIds, scanRegionalSheetsAssetCounts, syncAll12SheetsTab4FromTab1, getEffectiveGoogleToken, ensureManagersHaveEditorAccess, ensurePhaseColumnInAll12Sheets, ensurePdDiagnosticSchemaInAll12Sheets } from './utils/googleSheets';
 import AssetLoadingModal, { RegionalSheetStatus } from './components/AssetLoadingModal';
 import { clearAll12SheetsPdDiagnosticData } from './utils/googleSheets';
 import { getBangkokTimestamp } from './utils/dateUtils';
@@ -940,7 +940,7 @@ export default function App() {
             if (isRegionalOnly && targetArea) {
               if (getAssetArea(a) !== targetArea) return;
             }
-            const key = a.equipmentId ? `${a.spreadsheetId || id}_${a.equipmentId.trim()}_${a.number || idx}` : `ROW_${a.spreadsheetId || id}_${a.number || idx}`;
+            const key = a.equipmentId ? `${a.spreadsheetId || id}_${a.equipmentId.trim()}_${a.number || idx}_${idx}` : `ROW_${a.spreadsheetId || id}_${a.number || idx}_${idx}`;
             assetMap.set(key, a);
           });
 
@@ -1039,9 +1039,14 @@ export default function App() {
         updateLastFetchedTimestamp();
 
         if (activeToken && isAdminUser && !isRegionalOnly) {
-          syncAll12SheetsTab4FromTab1(activeToken).catch(err => {
-            console.warn("Background Tab 4 auto-sync notice:", err);
-          });
+          if (typeof sessionStorage !== 'undefined' && !sessionStorage.getItem('pea_pd_schema_v2_ensured')) {
+            sessionStorage.setItem('pea_pd_schema_v2_ensured', '1');
+            ensurePdDiagnosticSchemaInAll12Sheets(activeToken, uniqueIds)
+              .catch(err => {
+                sessionStorage.removeItem('pea_pd_schema_v2_ensured');
+                console.warn("Background Tab 4 schema ensure notice:", err);
+              });
+          }
           if (typeof sessionStorage !== 'undefined' && !sessionStorage.getItem('pea_phase_col_ai_ensured_v1')) {
             sessionStorage.setItem('pea_phase_col_ai_ensured_v1', '1');
             ensurePhaseColumnInAll12Sheets(activeToken, uniqueIds).catch(err => {
@@ -2361,7 +2366,9 @@ export default function App() {
                                           ? 'bg-purple-50/50 hover:bg-purple-50 border-purple-100/80 font-medium' 
                                           : 'bg-white hover:bg-slate-50 border-slate-100'
                                       } ${
-                                        n.type === 'submit_log'
+                                        n.type === 'deletion'
+                                          ? 'border-l-4 border-l-red-500'
+                                          : n.type === 'submit_log'
                                           ? 'border-l-4 border-l-indigo-500'
                                           : n.type === 'registration'
                                           ? 'border-l-4 border-l-emerald-500'
@@ -2370,13 +2377,21 @@ export default function App() {
                                     >
                                       <div className="flex items-center justify-between mb-1">
                                         <span className={`text-[9px] font-black px-1.5 py-0.5 rounded-md ${
-                                          n.type === 'submit_log'
+                                          n.type === 'deletion'
+                                            ? 'bg-red-50 text-red-700'
+                                            : n.type === 'submit_log'
                                             ? 'bg-indigo-50 text-indigo-700'
                                             : n.type === 'registration'
                                             ? 'bg-emerald-50 text-emerald-700'
                                             : 'bg-amber-50 text-amber-700'
                                         }`}>
-                                          {n.type === 'submit_log' ? 'LOG SUBMISSION' : n.type === 'registration' ? 'REGISTRATION' : 'ASSET EDIT'}
+                                          {n.type === 'deletion'
+                                            ? 'ASSET DELETED'
+                                            : n.type === 'submit_log'
+                                            ? 'LOG SUBMISSION'
+                                            : n.type === 'registration'
+                                            ? 'REGISTRATION'
+                                            : 'ASSET EDIT'}
                                         </span>
                                         <span className="text-[9px] text-slate-400 font-medium">{n.timestamp}</span>
                                       </div>
