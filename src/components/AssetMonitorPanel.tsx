@@ -619,10 +619,13 @@ export default function AssetMonitorPanel({
             >
               <option value="All">All Equipment Types</option>
               <option value="Underground Cable">Underground Cable</option>
+              <option value="Submarine Power Cable">Submarine Power Cable</option>
               <option value="Joint">Joint</option>
+              <option value="Subsea Repair Joint">Subsea Repair Joint</option>
               <option value="Oil Insulated Termination">Oil Insulated Termination</option>
               <option value="GND Link box">GND Link box</option>
               <option value="Lightning Arrester">Lightning Arrester</option>
+              <option value="Surge Counter">Surge Counter</option>
               <option value="Ring Main Unit">Ring Main Unit</option>
               <option value="Unit Substation">Unit Substation</option>
             </select>

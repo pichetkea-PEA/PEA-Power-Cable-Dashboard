@@ -9,6 +9,7 @@ import {
   ALL_EQUIPMENT_TYPES,
   VOLTAGE_LEVELS,
   getEquipmentTypeAbbreviation,
+  getPeaProtocolSpec,
   getManufacturersForEquipmentType,
   getDefaultCountryForManufacturer,
   COUNTRIES_OF_ORIGIN,
@@ -77,15 +78,41 @@ import {
   fetchLastSheetNumber, 
   getMasterSpreadsheetsMap, 
   batchUpdateSheetRows, 
-  getEffectiveGoogleToken 
+  getEffectiveGoogleToken,
+  ensureZmme020ColumnsInAll12Sheets
 } from '../utils/googleSheets';
 import { saveCentralAssetsCache, sendAdminNotification } from '../utils/firestore';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, Cell } from 'recharts';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Layers, CheckCircle2, ArrowLeftRight } from 'lucide-react';
 import { RegistrationProgressModal } from './RegistrationProgressModal';
 import { CsvDuplicateConflictModal, CsvDuplicateConflict } from './CsvDuplicateConflictModal';
+import { SapBrandModelPicker } from './SapBrandModelPicker';
 import { logAssetActivity } from '../utils/auditLogger';
 import { canUserRegisterAssets } from '../utils/userManagement';
+import {
+  validateSapBrandAndModel,
+  resolveSapBrand,
+  resolveSapModelForBrand,
+  SAP_DEFAULT_MODEL_THAI
+} from '../utils/sapBrandModelLibrary';
+import {
+  RegistrationModeKey,
+  REG_METHOD_ZPMC001,
+  REG_METHOD_ZMME020,
+  normalizeRegistrationMethod,
+  isZmme020Method,
+  modeKeyToMethodLabel,
+  resolveZmme020WarrantyDates,
+  detectCsvTemplateOrigin,
+  CsvOriginDetectionResult,
+  extractCanonicalCsvRow,
+  buildZmme020TemplateCsvString,
+  buildZmme020UpdatedCsvString,
+  buildZmme020SapTxtContent,
+  encodeWindows874Ansi,
+  normalizeCountryToFullName,
+  normalizeCountryToIso2
+} from '../utils/zmme020Utils';
 
 interface AdminRegistrationSuiteProps {
   assets: CableAsset[];
@@ -108,6 +135,124 @@ export default function AdminRegistrationSuite({
 
   // Navigation Tabs within Registration Suite
   const [activeSubTab, setActiveSubTab] = useState<'register' | 'integrity'>('register');
+
+  // Dual Registration Mode State (Option 1: ZPMC001 Without SerData | Option 2: ZMME020 With SerData)
+  const [registrationMode, setRegistrationMode] = useState<RegistrationModeKey>('ZPMC001');
+  const [showRegistrationModeModal, setShowRegistrationModeModal] = useState<boolean>(true);
+  const [detectedCsvOrigin, setDetectedCsvOrigin] = useState<CsvOriginDetectionResult | null>(null);
+  const [csvSerDataRows, setCsvSerDataRows] = useState<Array<{
+    registrationMethod: string;
+    materialCode: string;
+    batch: string;
+    poNumber: string;
+    poItem: string;
+    maintenanceArea: string;
+    warrantyUpdateIndicator: string;
+    warrantyStartDate: string;
+    warrantyEndDate: string;
+  }>>([]);
+  const [isSyncingZmme020Schema, setIsSyncingZmme020Schema] = useState<boolean>(false);
+  const [schemaSyncBanner, setSchemaSyncBanner] = useState<string | null>(null);
+
+  const isZmme020Active = registrationMode === 'ZMME020';
+
+  const evaluateZmme020RowValidation = (rec: any) => {
+    const activeZmme = isZmme020Active || isZmme020Method(rec?.registrationMethod);
+    if (!activeZmme) {
+      return {
+        hasErrors: false,
+        errorCount: 0,
+        materialCodeError: undefined as string | undefined,
+        brandError: undefined as string | undefined,
+        modelError: undefined as string | undefined
+      };
+    }
+    const matCode = String(rec?.materialCode || '').trim();
+    const materialCodeError = !matCode ? 'Material Code (รหัสพัสดุ) is required for ZMME020' : undefined;
+    const sapCheck = validateSapBrandAndModel(rec?.manufacturer, rec?.model);
+    const errors = [
+      materialCodeError,
+      !sapCheck.validBrand ? sapCheck.brandError : undefined,
+      !sapCheck.validModel ? sapCheck.modelError : undefined
+    ].filter(Boolean);
+    return {
+      hasErrors: errors.length > 0,
+      errorCount: errors.length,
+      materialCodeError,
+      brandError: !sapCheck.validBrand ? sapCheck.brandError : undefined,
+      modelError: !sapCheck.validModel ? sapCheck.modelError : undefined
+    };
+  };
+
+  const handleDownloadZmme020Template = () => {
+    const csvContent = buildZmme020TemplateCsvString();
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    const dateStr = new Date().toISOString().substring(0, 10);
+    link.setAttribute('download', `ZMME020_SerData_Template_${dateStr}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadLegacyZpmcTemplate = () => {
+    const headers = [
+      'Voltage Level', 'PEA Area', 'City', 'GPS', 'Location Type',
+      'Equipment Number ADS', 'Account Asset Number AA', 'Equipment Type', 'Size',
+      'PEA Number (ID)', 'Operate ID', 'Serial No', 'Manufacturer', 'Model', 'Country of Origin',
+      'Production Month', 'Year of Registration', 'Substation Name', 'Substation ID',
+      'Feeder', 'Landmark Location', 'Installation Date', 'WBS', 'Work Order',
+      'Business Type', 'Cost Center', 'GISTAG', 'Class', 'Contract Number',
+      'Asset Value', 'Equipment ID', 'QR Document', 'Phase'
+    ];
+    const sample = [
+      '22', 'C2', 'Chon Buri', '13.361143, 100.984673', 'Distribution Line',
+      '', '', 'Dry Type Termination', '240', '', '', 'SN-0001', '3M', 'QT-II Series', 'US',
+      '09', '2026', 'บางแสน', 'BSN', '01', 'Sample Legacy Termination', '27/11/2026',
+      '', '', '', '', '', 'Z_TM_TL', 'CN-2026-001', '', '', '', 'A'
+    ];
+    const esc = (v: string) => (v.includes(',') || v.includes('"') ? `"${v.replace(/"/g, '""')}"` : v);
+    const csvContent = '\uFEFF' + [headers.map(esc).join(','), sample.map(esc).join(',')].join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    const dateStr = new Date().toISOString().substring(0, 10);
+    link.setAttribute('download', `ZPMC001_Legacy_Template_${dateStr}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleManualSyncZmme020Schema = async () => {
+    setIsSyncingZmme020Schema(true);
+    setSchemaSyncBanner(null);
+    try {
+      const res = await ensureZmme020ColumnsInAll12Sheets(activeToken, spreadsheetIds);
+      if (res.totalChecked === 0) {
+        setSchemaSyncBanner(
+          `ERROR: No regional Google Sheets were reachable. Please connect Google Sheets OAuth (top-right) and click Sync Schema (AJ–AR) again.`
+        );
+      } else if (res.failedCount > 0) {
+        const firstErr = res.results.find(r => r.status === 'error')?.message || 'Google OAuth token expired or missing Editor permission';
+        setSchemaSyncBanner(
+          `ERROR: ${res.failedCount}/${res.totalChecked} sheets failed to write AJ–AR headers (${res.updatedCount} upgraded, ${res.alreadyPresentCount} ready). Reason: ${firstErr}. Please reconnect Google Sheets OAuth and try again.`
+        );
+      } else {
+        setSchemaSyncBanner(
+          `Database Schema Verified (${res.totalChecked}/${res.totalChecked} sheets): ${res.updatedCount} upgraded with AJ–AR headers, ${res.alreadyPresentCount} already ready, ${res.totalBackfilledRows} existing legacy row(s) tagged as ZPMC001 (No SerData).`
+        );
+      }
+    } catch (err: any) {
+      setSchemaSyncBanner(`ERROR: Schema sync failed — ${err?.message || 'Unable to verify all sheets right now.'}`);
+    } finally {
+      setIsSyncingZmme020Schema(false);
+    }
+  };
 
   // Manual Asset Entry Fields
   const [selectedArea, setSelectedArea] = useState<string>('N1');
@@ -152,11 +297,16 @@ export default function AdminRegistrationSuite({
   }, [assets, equipmentType]);
 
   const generatedPeaNumber = useMemo(() => {
-    const typeCode = getEquipmentTypeAbbreviation(equipmentType) || 'EQP';
-    const cleanSize = size.replace(/\s+/g, '').substring(0, 5);
+    const spec = getPeaProtocolSpec({
+      equipmentType,
+      voltage: voltageLevel,
+      locationType,
+      size,
+      yearOrDate: yearOfRegistration
+    });
     const paddedNum = String(runningNumber).padStart(4, '0');
-    return `${typeCode}${yearOfRegistration}-${voltageLevel}${cleanSize}${paddedNum}`;
-  }, [equipmentType, yearOfRegistration, voltageLevel, size, runningNumber]);
+    return `${spec.patternPrefix}${paddedNum}`;
+  }, [equipmentType, voltageLevel, locationType, size, yearOfRegistration, runningNumber]);
 
   const generatedEquipmentId = useMemo(() => {
     const params = {
@@ -307,9 +457,11 @@ export default function AdminRegistrationSuite({
 
   // Computed available size options based on equipment type and location type
   const availableSizes = useMemo(() => {
-    const isSubmarine = ['Submarine Power Cable', 'Submarine Cable'].includes(filterEquipmentType);
-    if (isSubmarine) {
-      return ['70 sq.mm', '90 sq.mm', '120 sq.mm', '185 sq.mm', '240 sq.mm', '300 sq.mm', '500 sq.mm', '800 sq.mm', 'Other'];
+    const isSubmarineOrRepairJoint = ['Submarine Power Cable', 'Submarine Cable', 'Subsea Repair Joint'].includes(filterEquipmentType);
+    if (isSubmarineOrRepairJoint) {
+      return filterEquipmentType === 'Subsea Repair Joint'
+        ? ['70 sq.mm', '90/95 sq.mm', '120 sq.mm', '185 sq.mm', '240 sq.mm', '300 sq.mm', '500 sq.mm', '800 sq.mm', 'Other']
+        : ['70 sq.mm', '90 sq.mm', '120 sq.mm', '185 sq.mm', '240 sq.mm', '300 sq.mm', '500 sq.mm', '800 sq.mm', 'Other'];
     }
     const cableOrTerm = ['Underground Cable', 'Oil Insulated Termination', 'Dry Type Termination', 'Heat Shrink Termination', 'Plug in Termination', 'Slip-On Termination', 'Cold Shrink Termination', 'Joint'].includes(filterEquipmentType);
     if (!cableOrTerm) {
@@ -338,9 +490,11 @@ export default function AdminRegistrationSuite({
 
   const handleEquipmentTypeChange = (newEq: EquipmentType) => {
     setFilterEquipmentType(newEq);
-    const isSubmarine = ['Submarine Power Cable', 'Submarine Cable'].includes(newEq);
-    if (isSubmarine) {
-      const sbSizes = ['70 sq.mm', '90 sq.mm', '120 sq.mm', '185 sq.mm', '240 sq.mm', '300 sq.mm', '500 sq.mm', '800 sq.mm', 'Other'];
+    const isSubmarineOrRepairJoint = ['Submarine Power Cable', 'Submarine Cable', 'Subsea Repair Joint'].includes(newEq);
+    if (isSubmarineOrRepairJoint) {
+      const sbSizes = newEq === 'Subsea Repair Joint'
+        ? ['70 sq.mm', '90/95 sq.mm', '120 sq.mm', '185 sq.mm', '240 sq.mm', '300 sq.mm', '500 sq.mm', '800 sq.mm', 'Other']
+        : ['70 sq.mm', '90 sq.mm', '120 sq.mm', '185 sq.mm', '240 sq.mm', '300 sq.mm', '500 sq.mm', '800 sq.mm', 'Other'];
       if (!sbSizes.includes(filterSize)) {
         setFilterSize('70 sq.mm');
       }
@@ -388,98 +542,13 @@ export default function AdminRegistrationSuite({
     setScanMessage('Scanning Column N ("PEA Number") across 12 Google Sheets using PEA Protocol filters...');
     try {
       const selectedYearNum = parseInt(filterYear, 10) || new Date().getFullYear();
-      const buddhistYr = selectedYearNum + 543;
-      const yy = String(buddhistYr).slice(-2);
-
-      let prefix = 'UG';
-      if (['Oil Insulated Termination', 'Dry Type Termination', 'Heat Shrink Termination', 'Plug in Termination', 'Slip-On Termination', 'Cold Shrink Termination'].includes(filterEquipmentType)) {
-        prefix = 'TM';
-      } else if (filterEquipmentType === 'Lightning Arrester') {
-        prefix = 'LA';
-      } else if (filterEquipmentType === 'Submarine Power Cable' || filterEquipmentType === 'Submarine Cable') {
-        prefix = 'SB';
-      } else if (filterEquipmentType === 'Underground Cable') {
-        prefix = 'UG';
-      } else if (filterEquipmentType === 'Ring Main Unit' || filterEquipmentType === 'Unit Substation') {
-        prefix = 'RU';
-      } else if (filterEquipmentType === 'Joint') {
-        prefix = 'JO';
-      } else if (filterEquipmentType === 'Air Break Switch') {
-        prefix = 'AB';
-      } else if (filterEquipmentType === 'GND Link box') {
-        prefix = 'GB';
-      } else if (filterEquipmentType === 'HV ATS' || filterEquipmentType === 'LV ATS') {
-        prefix = 'AM';
-      } else if (filterEquipmentType === 'Distribution Circuit') {
-        prefix = 'DC';
-      }
-
-      let x1 = '5';
-      if (filterVoltage === '22') x1 = '2';
-      else if (filterVoltage === '33') x1 = '3';
-      else if (filterVoltage === '69') x1 = '4';
-      else if (filterVoltage === '115') x1 = '5';
-      else if (filterVoltage === '230') x1 = '6';
-
-      let x2 = '0';
-      const s = (filterSize || '').toLowerCase();
-      const loc = (filterLocationType || '').toLowerCase();
-
-      if (prefix === 'SB') {
-        if (s.includes('70')) x2 = '1';
-        else if (s.includes('90') || s.includes('95')) x2 = '2';
-        else if (s.includes('120')) x2 = '3';
-        else if (s.includes('185')) x2 = '4';
-        else if (s.includes('240')) x2 = '5';
-        else if (s.includes('300')) x2 = '6';
-        else if (s.includes('500')) x2 = '7';
-        else if (s.includes('800')) x2 = '8';
-        else x2 = '9';
-      } else if (prefix === 'TM') {
-        if (loc.includes('substation')) {
-          if (s.includes('95')) x2 = '1';
-          else if (s.includes('240')) x2 = '2';
-          else if (s.includes('400')) x2 = '3';
-          else if (s.includes('500')) x2 = '4';
-          else if (s.includes('800')) x2 = '5';
-          else if (s.includes('35')) x2 = '6';
-          else if (s.includes('50')) x2 = '7';
-          else if (s.includes('300')) x2 = '8';
-          else x2 = '0';
-        } else {
-          x2 = '0';
-        }
-      } else if (prefix === 'LA' || prefix === 'RU' || prefix === 'AB' || prefix === 'GB' || prefix === 'AM' || prefix === 'DC') {
-        x2 = '0';
-      } else if (prefix === 'UG') {
-        if (s.includes('95')) x2 = '1';
-        else if (s.includes('240')) x2 = '2';
-        else if (s.includes('400')) x2 = '3';
-        else if (s.includes('500')) x2 = '4';
-        else if (s.includes('800')) x2 = '5';
-        else if (s.includes('35')) x2 = '6';
-        else if (s.includes('50')) x2 = '7';
-        else if (s.includes('300')) x2 = '8';
-        else x2 = '0';
-      } else if (prefix === 'JO') {
-        if (loc.includes('substation')) {
-          if (s.includes('95')) x2 = '1';
-          else if (s.includes('240')) x2 = '2';
-          else if (s.includes('400')) x2 = '3';
-          else if (s.includes('500')) x2 = '4';
-          else if (s.includes('800')) x2 = '5';
-          else if (s.includes('35')) x2 = '6';
-          else if (s.includes('50')) x2 = '7';
-          else if (s.includes('300')) x2 = '8';
-          else x2 = '0';
-        } else {
-          if (s.includes('separate')) x2 = '4';
-          else if (s.includes('straight')) x2 = '5';
-          else x2 = '0';
-        }
-      }
-
-      const patternPrefix = `${prefix}${yy}-${x1}${x2}`;
+      const { patternPrefix } = getPeaProtocolSpec({
+        equipmentType: filterEquipmentType,
+        voltage: filterVoltage,
+        locationType: filterLocationType,
+        size: filterSize,
+        yearOrDate: selectedYearNum
+      });
 
       let latestPea = 'N/A';
       let bestArea = '-';
@@ -795,6 +864,13 @@ export default function AdminRegistrationSuite({
     if (!c || BLANK_IDENTIFIERS_SET.has(c)) return false;
     if (c === d) return false;
 
+    // Country of Origin: treat ISO 2-letter codes (e.g. "CN") and full names ("China") as equivalent
+    if (label === 'Country') {
+      const cFull = normalizeCompareVal(normalizeCountryToFullName(csvVal));
+      const dFull = normalizeCompareVal(normalizeCountryToFullName(dbVal));
+      if (cFull && dFull && cFull === dFull) return false;
+    }
+
     // Numbers with units: e.g. "115" vs "115 kv" or "400" vs "400 sq.mm"
     const cDigits = c.replace(/[^0-9.]/g, '');
     const dDigits = d.replace(/[^0-9.]/g, '');
@@ -902,7 +978,12 @@ export default function AdminRegistrationSuite({
       for (const col of COMPARISON_COLUMNS) {
         const effectiveIdx = col.dbField === 'phase' && headerPhaseIdx >= 0 ? headerPhaseIdx : col.csvIdx;
         const rawCsvVal = (row[effectiveIdx] || '').trim();
-        const csvVal = col.dbField === 'phase' ? normalizePhaseValue(rawCsvVal) : rawCsvVal;
+        const csvVal =
+          col.dbField === 'phase'
+            ? normalizePhaseValue(rawCsvVal)
+            : col.dbField === 'country'
+              ? normalizeCountryToFullName(rawCsvVal)
+              : rawCsvVal;
         const dbVal = String(col.getDbVal(matchAsset) || '').trim();
 
         if (!csvVal || BLANK_IDENTIFIERS_SET.has(csvVal.toLowerCase())) {
@@ -1210,7 +1291,7 @@ export default function AdminRegistrationSuite({
           getValForSheetCol(4, existing.city),
           getValForSheetCol(5, existing.equipmentType),
           getValForSheetCol(6, existing.manufacturer),
-          getValForSheetCol(7, existing.country),
+          normalizeCountryToFullName(getValForSheetCol(7, existing.country)),
           getValForSheetCol(8, existing.locationType),
           getValForSheetCol(9, existing.substationName),
           getValForSheetCol(10, existing.landmark || 'Primary Feeder Line'),
@@ -1237,14 +1318,61 @@ export default function AdminRegistrationSuite({
           getValForSheetCol(31, existing.assetValue || ''),
           existing.equipmentId || '',
           getValForSheetCol(33, existing.qrDocument || ''),
-          getValForSheetCol(34, existing.phase || '')
+          getValForSheetCol(34, existing.phase || ''),
+          // Preserve or update Columns AJ-AR based on detected CSV origin
+          (() => {
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload
+              ? REG_METHOD_ZMME020
+              : normalizeRegistrationMethod(existing.registrationMethod);
+          })(),
+          (() => {
+            const ser = csvSerDataRows[item.csvRowIndex];
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload ? (ser?.materialCode || existing.materialCode || '') : (existing.materialCode || '');
+          })(),
+          (() => {
+            const ser = csvSerDataRows[item.csvRowIndex];
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload ? (ser?.batch || existing.batch || 'N') : (existing.batch || '');
+          })(),
+          (() => {
+            const ser = csvSerDataRows[item.csvRowIndex];
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload ? (ser?.poNumber || existing.poNumber || '') : (existing.poNumber || '');
+          })(),
+          (() => {
+            const ser = csvSerDataRows[item.csvRowIndex];
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload ? (ser?.poItem || existing.poItem || '') : (existing.poItem || '');
+          })(),
+          (() => {
+            const ser = csvSerDataRows[item.csvRowIndex];
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload ? (ser?.maintenanceArea || existing.maintenanceArea || '') : (existing.maintenanceArea || '');
+          })(),
+          (() => {
+            const ser = csvSerDataRows[item.csvRowIndex];
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload ? (ser?.warrantyUpdateIndicator ?? existing.warrantyUpdateIndicator ?? '') : (existing.warrantyUpdateIndicator || '');
+          })(),
+          (() => {
+            const ser = csvSerDataRows[item.csvRowIndex];
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload ? (ser?.warrantyStartDate || existing.warrantyStartDate || '') : (existing.warrantyStartDate || '');
+          })(),
+          (() => {
+            const ser = csvSerDataRows[item.csvRowIndex];
+            const isZmmeUpload = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+            return isZmmeUpload ? (ser?.warrantyEndDate || existing.warrantyEndDate || '') : (existing.warrantyEndDate || '');
+          })()
         ];
 
         if (!batchUpdatesBySheet[match.spreadsheetId]) {
           batchUpdatesBySheet[match.spreadsheetId] = [];
         }
         batchUpdatesBySheet[match.spreadsheetId].push({
-          range: `'General Information'!A${match.rowIndex}:AI${match.rowIndex}`,
+          range: `'General Information'!A${match.rowIndex}:AR${match.rowIndex}`,
           values: [fullRowValues]
         });
 
@@ -1711,28 +1839,103 @@ export default function AdminRegistrationSuite({
       const headerRow = allParsedRows[0];
       const rawDataRows = allParsedRows.slice(1);
 
+      // Auto-detect uploaded CSV origin: Legacy ZPMC001 vs Mixed ZMME020 vs Raw Thai ZMME020
+      const originDetection = detectCsvTemplateOrigin(headerRow, rawDataRows);
+      setDetectedCsvOrigin(originDetection);
+
+      // Canonical 33-column legacy header projection so downstream checks & duplicate scanners stay 100% column-safe
+      const canonicalLegacyHeaderRow =
+        originDetection.origin === 'ZPMC001'
+          ? headerRow
+          : [
+              'Voltage Level', 'PEA Area', 'City', 'GPS', 'Location Type',
+              'Equipment Number ADS', 'Account Asset Number AA', 'Equipment Type', 'Size',
+              'PEA Number (ID)', 'Operate ID', 'Serial No', 'Manufacturer', 'Model', 'Country of Origin',
+              'Production Month', 'Year of Registration', 'Substation Name', 'Substation ID',
+              'Feeder', 'Landmark Location', 'Installation Date', 'WBS', 'Work Order',
+              'Business Type', 'Cost Center', 'GISTAG', 'Class', 'Contract Number',
+              'Asset Value', 'Equipment ID', 'QR Document', 'Phase'
+            ];
+
       // Asset Amount Checking & Strict Trailing Empty Row Truncation:
-      // Stop counting assets immediately after finding an empty row of data in the first column or any column.
       const validDataRows: string[][] = [];
+      const extractedSerDataList: Array<{
+        registrationMethod: string;
+        materialCode: string;
+        batch: string;
+        poNumber: string;
+        poItem: string;
+        maintenanceArea: string;
+        warrantyUpdateIndicator: string;
+        warrantyStartDate: string;
+        warrantyEndDate: string;
+      }> = [];
+
       for (let i = 0; i < rawDataRows.length; i++) {
-        const row = rawDataRows[i];
+        const rawRow = rawDataRows[i];
 
         // 1. Check if all cells in the row are empty or whitespace
-        const isAllCellsEmpty = row.every(cell => !cell || cell.trim() === '');
-
-        // 2. Check if all essential identifier columns (Col A Voltage, Col B Area, Col C City, Col H EqType) are blank
-        const isCoreDataEmpty = !row[0]?.trim() && !row[1]?.trim() && !row[2]?.trim() && !row[7]?.trim();
-
-        if (isAllCellsEmpty || isCoreDataEmpty) {
-          console.log(`[CSV Asset Count Check] Empty row encountered at row #${i + 2}. Stopping row count. Successfully detected ${validDataRows.length} valid asset records.`);
+        const isAllCellsEmpty = rawRow.every(cell => !cell || cell.trim() === '');
+        if (isAllCellsEmpty) {
+          console.log(`[CSV Asset Count Check] Empty row encountered at row #${i + 2}. Stopping row count.`);
           break;
         }
 
-        // Background Data Integrity Auto-Transformation Process during CSV upload:
-        // - Rule 4 (GPS, Col D / index 3): Convert DMS / DDM / UTM to Decimal Degrees (Latitude, Longitude)
-        // - Rule 7 (Year of Registration, Col Q / index 16): Convert Buddhist calendar year to Gregorian calendar year
-        // - Rule 8 (Installation Date, Col V / index 21): Convert text-style date (e.g. "19082024") to "DD/MM/YYYY" (e.g. "19/8/2024")
-        const transformedRow = [...row];
+        // Extract canonical fields header-aware (supports Legacy ZPMC001, Mixed ZMME020, and Raw Thai ZMME020)
+        const canon = extractCanonicalCsvRow(rawRow, headerRow, originDetection.origin);
+
+        // 2. Check if essential identifier columns are blank
+        const isCoreDataEmpty =
+          !canon.voltageLevel && !canon.peaArea && !canon.city && !canon.equipmentType && !canon.materialCode && !canon.peaNumber;
+        if (isCoreDataEmpty) {
+          console.log(`[CSV Asset Count Check] Empty core row encountered at row #${i + 2}. Stopping row count.`);
+          break;
+        }
+
+        // Auto-normalize SAP Brand/Model casing if ZMME020 template or active mode
+        const isRowZmme = originDetection.origin !== 'ZPMC001' || registrationMode === 'ZMME020';
+        const resolvedBrand = isRowZmme ? (resolveSapBrand(canon.manufacturer) || canon.manufacturer) : canon.manufacturer;
+        const resolvedModel = isRowZmme
+          ? (resolveSapModelForBrand(resolvedBrand, canon.model) || (canon.model === '???????' ? SAP_DEFAULT_MODEL_THAI : canon.model))
+          : canon.model;
+
+        // Build canonical 33-column array for unified processing
+        const transformedRow: string[] = [
+          canon.voltageLevel,
+          canon.peaArea,
+          canon.city,
+          canon.gps,
+          canon.locationType,
+          canon.ads,
+          canon.aa,
+          canon.equipmentType,
+          canon.size,
+          canon.peaNumber,
+          canon.operateId,
+          canon.serialNumber,
+          resolvedBrand,
+          resolvedModel,
+          canon.country,
+          canon.productionMonth,
+          canon.yearOfRegistration,
+          canon.substationName,
+          canon.substationId,
+          canon.feeder,
+          canon.landmark,
+          canon.installationDate,
+          canon.wbs,
+          canon.workOrder,
+          canon.businessType,
+          canon.costCenter,
+          canon.gistag,
+          canon.classVal,
+          canon.contractNumber,
+          canon.assetValue,
+          canon.equipmentId,
+          canon.qrDocument,
+          canon.phase
+        ];
+
         if (transformedRow[3] !== undefined && transformedRow[3].trim() !== '') {
           const gpsCheck = validateAndTransformCsvGps(transformedRow[3]);
           if (gpsCheck.isValid) {
@@ -1752,8 +1955,30 @@ export default function AdminRegistrationSuite({
           }
         }
 
+        const resolvedWarranty = resolveZmme020WarrantyDates(
+          transformedRow[21],
+          canon.warrantyStartDate,
+          canon.warrantyEndDate
+        );
+
         validDataRows.push(transformedRow);
+        extractedSerDataList.push({
+          registrationMethod:
+            originDetection.origin !== 'ZPMC001'
+              ? REG_METHOD_ZMME020
+              : canon.registrationMethod || REG_METHOD_ZPMC001,
+          materialCode: canon.materialCode,
+          batch: canon.batch || (originDetection.origin !== 'ZPMC001' ? 'N' : ''),
+          poNumber: canon.poNumber,
+          poItem: canon.poItem,
+          maintenanceArea: canon.maintenanceArea,
+          warrantyUpdateIndicator: canon.warrantyUpdateIndicator,
+          warrantyStartDate: resolvedWarranty.warrantyStartDate,
+          warrantyEndDate: resolvedWarranty.warrantyEndDate
+        });
       }
+
+      setCsvSerDataRows(extractedSerDataList);
 
       if (validDataRows.length === 0) {
         setValidationErrors(["No valid asset data rows found below header (first data row is empty or missing required values)."]);
@@ -1815,7 +2040,8 @@ export default function AdminRegistrationSuite({
 
         // Compare other columns (PEA, ADS, and AA are permanent identifiers and unable to change)
         for (const col of COMPARISON_COLUMNS) {
-          const csvVal = (row[col.csvIdx] || '').trim();
+          const rawCsvVal = (row[col.csvIdx] || '').trim();
+          const csvVal = col.dbField === 'country' ? normalizeCountryToFullName(rawCsvVal) : rawCsvVal;
           const dbVal = String(col.getDbVal(matchAsset) || '').trim();
           if (!csvVal || BLANK_IDENTIFIERS_SET.has(csvVal.toLowerCase())) {
             continue;
@@ -1880,10 +2106,10 @@ export default function AdminRegistrationSuite({
       // -------------------------------------------------------------------------
       const hasAllThreeWithChanges = recordsWithAllThreeInDb > 0 && recordsWithChangesCount > 0;
 
-      // Prepare parsed rows and trigger the Import Option selector pop-up modal
-      const rows = [headerRow, ...validDataRows];
+      // Prepare parsed rows (canonical 33-col projection) and trigger the Import Option selector pop-up modal
+      const rows = [canonicalLegacyHeaderRow, ...validDataRows];
       setCsvParsedRows(rows);
-      setSavedHeaderRowForAutoResolve(headerRow);
+      setSavedHeaderRowForAutoResolve(canonicalLegacyHeaderRow);
       setSavedDataRowsForAutoResolve(validDataRows);
       setValidationErrors([]);
       setOption2StatusMsg('');
@@ -1928,113 +2154,13 @@ export default function AdminRegistrationSuite({
 
     // New Concept: PEA Number is generated using Column R "Installation Date" year converted to Buddhist Era (BE)
     const dateOrYearStr = (installationDate && installationDate.trim()) ? installationDate : (regYear || '');
-    let yearNum = new Date().getFullYear();
-    
-    if (dateOrYearStr) {
-      const match = dateOrYearStr.match(/\b(19\d\d|20\d\d|25\d\d)\b/);
-      if (match) {
-        yearNum = parseInt(match[1], 10);
-      } else {
-        const parsedDate = new Date(dateOrYearStr);
-        if (!isNaN(parsedDate.getTime())) {
-          yearNum = parsedDate.getFullYear();
-        }
-      }
-    }
-
-    const buddhistYr = yearNum > 2500 ? yearNum : yearNum + 543;
-    const yy = String(buddhistYr).slice(-2);
-
-    let prefix = 'UG';
-    if (eqLower.includes('termination')) {
-      prefix = 'TM';
-    } else if (eqLower.includes('lightning') || eqLower.includes('arrester')) {
-      prefix = 'LA';
-    } else if (eqLower.includes('submarine')) {
-      prefix = 'SB';
-    } else if (eqLower.includes('underground') || eqLower.includes('cable')) {
-      prefix = 'UG';
-    } else if (eqLower.includes('ring main') || eqLower.includes('unit substation') || eqLower.includes('rmu')) {
-      prefix = 'RU';
-    } else if (eqLower.includes('joint')) {
-      prefix = 'JO';
-    } else if (eqLower.includes('air break') || eqLower.includes('switch')) {
-      prefix = 'AB';
-    } else if (eqLower.includes('link box') || eqLower.includes('gnd')) {
-      prefix = 'GB';
-    } else if (eqLower.includes('ats')) {
-      prefix = 'AM';
-    } else if (eqLower.includes('distribution circuit')) {
-      prefix = 'DC';
-    }
-
-    let x1 = '5';
-    const vStr = String(volt || '').trim();
-    if (vStr.includes('230')) x1 = '6';
-    else if (vStr.includes('115')) x1 = '5';
-    else if (vStr.includes('69')) x1 = '4';
-    else if (vStr.includes('33')) x1 = '3';
-    else if (vStr.includes('22')) x1 = '2';
-
-    let x2 = '0';
-    const s = (sz || '').toLowerCase();
-    const loc = (locType || '').toLowerCase();
-
-    if (prefix === 'SB') {
-      if (s.includes('70')) x2 = '1';
-      else if (s.includes('90') || s.includes('95')) x2 = '2';
-      else if (s.includes('120')) x2 = '3';
-      else if (s.includes('185')) x2 = '4';
-      else if (s.includes('240')) x2 = '5';
-      else if (s.includes('300')) x2 = '6';
-      else if (s.includes('500')) x2 = '7';
-      else if (s.includes('800')) x2 = '8';
-      else x2 = '9';
-    } else if (prefix === 'TM') {
-      if (loc.includes('substation')) {
-        if (s.includes('95')) x2 = '1';
-        else if (s.includes('240')) x2 = '2';
-        else if (s.includes('400')) x2 = '3';
-        else if (s.includes('500')) x2 = '4';
-        else if (s.includes('800')) x2 = '5';
-        else if (s.includes('35')) x2 = '6';
-        else if (s.includes('50')) x2 = '7';
-        else if (s.includes('300')) x2 = '8';
-        else x2 = '0';
-      } else {
-        x2 = '0';
-      }
-    } else if (['LA', 'RU', 'AB', 'GB', 'AM', 'DC'].includes(prefix)) {
-      x2 = '0';
-    } else if (prefix === 'UG') {
-      if (s.includes('95')) x2 = '1';
-      else if (s.includes('240')) x2 = '2';
-      else if (s.includes('400')) x2 = '3';
-      else if (s.includes('500')) x2 = '4';
-      else if (s.includes('800')) x2 = '5';
-      else if (s.includes('35')) x2 = '6';
-      else if (s.includes('50')) x2 = '7';
-      else if (s.includes('300')) x2 = '8';
-      else x2 = '0';
-    } else if (prefix === 'JO') {
-      if (loc.includes('substation')) {
-        if (s.includes('95')) x2 = '1';
-        else if (s.includes('240')) x2 = '2';
-        else if (s.includes('400')) x2 = '3';
-        else if (s.includes('500')) x2 = '4';
-        else if (s.includes('800')) x2 = '5';
-        else if (s.includes('35')) x2 = '6';
-        else if (s.includes('50')) x2 = '7';
-        else if (s.includes('300')) x2 = '8';
-        else x2 = '0';
-      } else {
-        if (s.includes('separate')) x2 = '4';
-        else if (s.includes('straight')) x2 = '5';
-        else x2 = '0';
-      }
-    }
-
-    const patternPrefix = `${prefix}${yy}-${x1}${x2}`;
+    const { patternPrefix } = getPeaProtocolSpec({
+      equipmentType: eqType,
+      voltage: volt,
+      locationType: locType,
+      size: sz,
+      yearOrDate: dateOrYearStr
+    });
     
     // Fast O(1) sequence number resolution if map provided
     let usedSeqNumbers: Set<number>;
@@ -2096,6 +2222,8 @@ export default function AdminRegistrationSuite({
     setOption2ReviewList([]);
     setCsvFileObj(null);
     setCsvParsedRows([]);
+    setDetectedCsvOrigin(null);
+    setCsvSerDataRows([]);
     setOption2StatusMsg('');
     setShowImportOptionModal(false);
     setShowExactMatchModal(false);
@@ -2195,7 +2323,7 @@ export default function AdminRegistrationSuite({
         const serialNumber = (cols[11] || '').trim();
         const manufacturer = (cols[12] || '').trim();
         const model = (cols[13] || '').trim();
-        const country = (cols[14] || '').trim() || getDefaultCountryForManufacturer(manufacturer) || '';
+        const country = normalizeCountryToFullName((cols[14] || '').trim() || getDefaultCountryForManufacturer(manufacturer) || '');
         const rawProdMonth = (cols[15] || '').trim();
         const rawYearOfReg = (cols[16] || '').trim();
         const substationName = (cols[17] || '').trim();
@@ -2279,6 +2407,14 @@ export default function AdminRegistrationSuite({
           peaNumber: autoPea
         });
 
+        const serRow = csvSerDataRows[i];
+        const rowRegMethod = modeKeyToMethodLabel(registrationMode);
+        const resolvedWarranty1 = resolveZmme020WarrantyDates(
+          installationDate,
+          serRow?.warrantyStartDate,
+          serRow?.warrantyEndDate
+        );
+
         parsedReview.push({
           rowNum: i + 2,
           area,
@@ -2315,7 +2451,17 @@ export default function AdminRegistrationSuite({
           yearOfRegistration,
           assetValue,
           qrDocument,
-          phase
+          phase,
+          // ZMME020 SerData fields (Cols AJ-AR)
+          registrationMethod: rowRegMethod,
+          materialCode: isZmme020Active ? (serRow?.materialCode || '') : '',
+          batch: isZmme020Active ? (serRow?.batch || 'N') : '',
+          poNumber: isZmme020Active ? (serRow?.poNumber || '') : '',
+          poItem: isZmme020Active ? (serRow?.poItem || '') : '',
+          maintenanceArea: isZmme020Active ? (serRow?.maintenanceArea || '') : '',
+          warrantyUpdateIndicator: isZmme020Active ? (serRow?.warrantyUpdateIndicator || '') : '',
+          warrantyStartDate: isZmme020Active ? resolvedWarranty1.warrantyStartDate : '',
+          warrantyEndDate: isZmme020Active ? resolvedWarranty1.warrantyEndDate : ''
         });
       }
 
@@ -2351,6 +2497,72 @@ export default function AdminRegistrationSuite({
     originalHeaders?: string[],
     originalRows?: string[][]
   ) => {
+    const useZmme020Export =
+      isZmme020Active ||
+      detectedCsvOrigin?.origin === 'ZMME020' ||
+      detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI' ||
+      reviewList.some((r) => isZmme020Method(r?.registrationMethod));
+
+    if (useZmme020Export) {
+      const csvContent = buildZmme020UpdatedCsvString(
+        reviewList.map((rec) => ({
+          registrationMethod: REG_METHOD_ZMME020,
+          voltageLevel: rec.voltageLevel,
+          peaArea: rec.area,
+          city: rec.city,
+          gps: rec.gps,
+          locationType: rec.locationType,
+          substationName: rec.substationName,
+          substationId: rec.substationId,
+          feeder: rec.feeder,
+          landmark: rec.landmark,
+          phase: rec.phase,
+          materialCode: rec.materialCode,
+          batch: rec.batch || 'N',
+          equipmentType: rec.equipmentType,
+          size: rec.size,
+          peaNumber: (rec.equipmentType || '').toLowerCase().includes('distribution circuit') ? '' : rec.peaNumber,
+          operateId: rec.operateId,
+          ads: rec.adsNumber,
+          aa: rec.assetNumber,
+          manufacturer: rec.manufacturer,
+          model: rec.model,
+          serialNumber: rec.serialNumber,
+          country: normalizeCountryToIso2(rec.country),
+          productionMonth: rec.productionMonth,
+          yearOfRegistration: rec.yearOfRegistration,
+          installationDate: rec.installationDate,
+          warrantyUpdateIndicator: rec.warrantyUpdateIndicator,
+          warrantyStartDate: rec.warrantyStartDate,
+          warrantyEndDate: rec.warrantyEndDate,
+          classVal: rec.class,
+          contractNumber: rec.contractNumber,
+          poNumber: rec.poNumber,
+          poItem: rec.poItem,
+          maintenanceArea: rec.maintenanceArea,
+          assetValue: rec.assetValue,
+          wbs: rec.wbs,
+          workOrder: rec.workOrder,
+          businessType: rec.businessType,
+          costCenter: rec.costCenter,
+          gistag: rec.gistag,
+          equipmentId: rec.equipmentId,
+          qrDocument: rec.qrDocument
+        }))
+      );
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      const dateStr = new Date().toISOString().substring(0, 10);
+      link.setAttribute('download', `ZMME020_Registered_Assets_${dateStr}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      return;
+    }
+
     let csvLines: string[] = [];
 
     if (originalHeaders && originalHeaders.length > 0 && originalRows && originalRows.length === reviewList.length) {
@@ -2459,6 +2671,59 @@ export default function AdminRegistrationSuite({
     reviewList: any[],
     originalRows?: string[][]
   ) => {
+    const useZmme020Export =
+      isZmme020Active ||
+      detectedCsvOrigin?.origin === 'ZMME020' ||
+      detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI' ||
+      reviewList.some((r) => isZmme020Method(r?.registrationMethod));
+
+    if (useZmme020Export) {
+      const { content } = buildZmme020SapTxtContent(
+        reviewList.map((rec) => {
+          const isDistCircuit = (rec.equipmentType || '').toLowerCase().includes('distribution circuit');
+          return {
+            peaNumber: isDistCircuit ? '' : (rec.peaNumber || ''),
+            materialCode: rec.materialCode || '',
+            equipmentType: rec.equipmentType || '',
+            batch: rec.batch || 'N',
+            voltageLevel: rec.voltageLevel || '',
+            installationDate: rec.installationDate || '',
+            assetValue: rec.assetValue || '',
+            manufacturer: resolveSapBrand(rec.manufacturer) || rec.manufacturer || '',
+            model: resolveSapModelForBrand(rec.manufacturer, rec.model) || rec.model || '',
+            serialNumber: rec.serialNumber || '',
+            country: normalizeCountryToIso2(rec.country || ''),
+            yearOfRegistration: rec.yearOfRegistration || '',
+            productionMonth: rec.productionMonth || '',
+            businessType: rec.businessType || '',
+            costCenter: rec.costCenter || '',
+            wbs: rec.wbs || '',
+            warrantyUpdateIndicator: rec.warrantyUpdateIndicator || '',
+            warrantyStartDate: rec.warrantyStartDate || '',
+            warrantyEndDate: rec.warrantyEndDate || '',
+            maintenanceArea: rec.maintenanceArea || '',
+            poNumber: rec.poNumber || '',
+            poItem: rec.poItem || '',
+            classVal: rec.class || '',
+            contractNumber: rec.contractNumber || ''
+          };
+        })
+      );
+
+      const encodedBytes = encodeWindows874Ansi(content);
+      const blob = new Blob([encodedBytes], { type: 'text/plain;charset=windows-874;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      const dateStr = new Date().toISOString().substring(0, 10);
+      link.setAttribute('download', `ZMME020_SAP_Upload_${dateStr}.txt`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      return;
+    }
+
     const headers = [
       'RM63E-EQUNR', 'RM63E-DATSL', 'RM63E-EQTYP', 'ITOB-SHTXT', 'ITOB-EQART',
       'ITOB-BRGEW', 'ITOB-GEWEI', 'ITOB-GROES', 'ITOB-INVNR', 'ITOB-INBDT',
@@ -2522,18 +2787,7 @@ export default function AdminRegistrationSuite({
       return mStr;
     };
 
-    const mapCountryToCode = (c: string) => {
-      if (!c) return '';
-      const upper = c.trim().toUpperCase();
-      if (upper === 'CHINA' || upper === 'CN') return 'CN';
-      if (upper === 'UNITED KINGDOM' || upper === 'UK' || upper === 'GREAT BRITAIN' || upper === 'GB') return 'UK';
-      if (upper === 'THAILAND' || upper === 'TH') return 'TH';
-      if (upper === 'JAPAN' || upper === 'JP') return 'JP';
-      if (upper === 'GERMANY' || upper === 'DE') return 'DE';
-      if (upper === 'USA' || upper === 'UNITED STATES' || upper === 'US') return 'US';
-      if (upper.length === 2) return upper;
-      return upper.slice(0, 2);
-    };
+    const mapCountryToCode = (c: string) => normalizeCountryToIso2(c);
 
     reviewList.forEach((rec, idx) => {
       const origRow = originalRows && originalRows[idx] ? originalRows[idx] : [];
@@ -2939,7 +3193,7 @@ export default function AdminRegistrationSuite({
             rec.city || rec.area,
             rec.equipmentType,
             rec.manufacturer,
-            rec.country,
+            normalizeCountryToFullName(rec.country),
             rec.locationType,
             rec.substationName,
             rec.landmark || 'Primary Feeder Line',
@@ -2966,7 +3220,17 @@ export default function AdminRegistrationSuite({
             rec.assetValue || '',
             rec.equipmentId,
             rec.qrDocument || '',
-            rec.phase || ''
+            rec.phase || '',
+            // Columns AJ-AR (Registration Method + 8 ZMME020 SerData fields)
+            modeKeyToMethodLabel(registrationMode),
+            isZmme020Active ? (rec.materialCode || '') : '',
+            isZmme020Active ? (rec.batch || 'N') : '',
+            isZmme020Active ? (rec.poNumber || '') : '',
+            isZmme020Active ? (rec.poItem || '') : '',
+            isZmme020Active ? (rec.maintenanceArea || '') : '',
+            isZmme020Active ? (rec.warrantyUpdateIndicator || '') : '',
+            isZmme020Active ? (resolveZmme020WarrantyDates(rec.installationDate, rec.warrantyStartDate, rec.warrantyEndDate).warrantyStartDate) : '',
+            isZmme020Active ? (resolveZmme020WarrantyDates(rec.installationDate, rec.warrantyStartDate, rec.warrantyEndDate).warrantyEndDate) : ''
           ];
           generalRowsBatch.push(genRow);
 
@@ -2995,7 +3259,7 @@ export default function AdminRegistrationSuite({
             city: rec.city || rec.area || '',
             equipmentType: rec.equipmentType || 'Underground Cable',
             manufacturer: rec.manufacturer || '',
-            country: rec.country || '',
+            country: normalizeCountryToFullName(rec.country) || '',
             locationType: rec.locationType || 'Distribution Line',
             substationName: rec.substationName || '',
             landmark: rec.landmark || 'Primary Feeder Line',
@@ -3028,6 +3292,15 @@ export default function AdminRegistrationSuite({
             equipmentId: rec.equipmentId || '',
             qrDocument: rec.qrDocument || '',
             phase: rec.phase || '',
+            registrationMethod: modeKeyToMethodLabel(registrationMode),
+            materialCode: isZmme020Active ? (rec.materialCode || '') : '',
+            batch: isZmme020Active ? (rec.batch || 'N') : '',
+            poNumber: isZmme020Active ? (rec.poNumber || '') : '',
+            poItem: isZmme020Active ? (rec.poItem || '') : '',
+            maintenanceArea: isZmme020Active ? (rec.maintenanceArea || '') : '',
+            warrantyUpdateIndicator: isZmme020Active ? (rec.warrantyUpdateIndicator || '') : '',
+            warrantyStartDate: isZmme020Active ? resolveZmme020WarrantyDates(rec.installationDate, rec.warrantyStartDate, rec.warrantyEndDate).warrantyStartDate : '',
+            warrantyEndDate: isZmme020Active ? resolveZmme020WarrantyDates(rec.installationDate, rec.warrantyStartDate, rec.warrantyEndDate).warrantyEndDate : '',
             healthScore: 100,
             healthStatus: 'Green',
             spreadsheetId: currentSpId !== 'local_sheet' ? currentSpId : undefined,
@@ -3181,7 +3454,7 @@ export default function AdminRegistrationSuite({
         const serialNumber = (cols[11] || '').trim();
         const manufacturer = (cols[12] || '').trim();
         const model = (cols[13] || '').trim();
-        const country = (cols[14] || '').trim() || getDefaultCountryForManufacturer(manufacturer) || '';
+        const country = normalizeCountryToFullName((cols[14] || '').trim() || getDefaultCountryForManufacturer(manufacturer) || '');
         const rawProdMonth = (cols[15] || '').trim();
         const rawYearOfReg = (cols[16] || '').trim();
         const substationName = (cols[17] || '').trim();
@@ -3257,6 +3530,14 @@ export default function AdminRegistrationSuite({
           peaNumber
         });
 
+        const serRow2 = csvSerDataRows[i];
+        const isZmmeUpload2 = detectedCsvOrigin?.origin === 'ZMME020' || detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI';
+        const resolvedWarranty2 = resolveZmme020WarrantyDates(
+          installationDate,
+          serRow2?.warrantyStartDate,
+          serRow2?.warrantyEndDate
+        );
+
         parsedReview2.push({
           rowNum: i + 2,
           area,
@@ -3293,7 +3574,16 @@ export default function AdminRegistrationSuite({
           yearOfRegistration,
           assetValue,
           qrDocument,
-          phase
+          phase,
+          registrationMethod: isZmmeUpload2 ? REG_METHOD_ZMME020 : REG_METHOD_ZPMC001,
+          materialCode: isZmmeUpload2 ? (serRow2?.materialCode || '') : '',
+          batch: isZmmeUpload2 ? (serRow2?.batch || 'N') : '',
+          poNumber: isZmmeUpload2 ? (serRow2?.poNumber || '') : '',
+          poItem: isZmmeUpload2 ? (serRow2?.poItem || '') : '',
+          maintenanceArea: isZmmeUpload2 ? (serRow2?.maintenanceArea || '') : '',
+          warrantyUpdateIndicator: isZmmeUpload2 ? (serRow2?.warrantyUpdateIndicator || '') : '',
+          warrantyStartDate: isZmmeUpload2 ? resolvedWarranty2.warrantyStartDate : '',
+          warrantyEndDate: isZmmeUpload2 ? resolvedWarranty2.warrantyEndDate : ''
         });
       }
 
@@ -3527,6 +3817,23 @@ export default function AdminRegistrationSuite({
           const updatedQr = newQr ? newQr : (existing.qrDocument || '');
           const updatedPhase = newPhase ? newPhase : (existing.phase || '');
 
+          const isZmmeSourceFile =
+            detectedCsvOrigin?.origin === 'ZMME020' ||
+            detectedCsvOrigin?.origin === 'RAW_ZMME020_THAI' ||
+            isZmme020Method(item.registrationMethod);
+          const resolvedMethodForRow = isZmmeSourceFile
+            ? REG_METHOD_ZMME020
+            : normalizeRegistrationMethod(existing.registrationMethod);
+          const updatedMatCode = isZmmeSourceFile ? (item.materialCode || existing.materialCode || '') : (existing.materialCode || '');
+          const updatedBatch = isZmmeSourceFile ? (item.batch || existing.batch || 'N') : (existing.batch || '');
+          const updatedPoNum = isZmmeSourceFile ? (item.poNumber ?? existing.poNumber ?? '') : (existing.poNumber || '');
+          const updatedPoItem = isZmmeSourceFile ? (item.poItem ?? existing.poItem ?? '') : (existing.poItem || '');
+          const updatedMaintArea = isZmmeSourceFile ? (item.maintenanceArea ?? existing.maintenanceArea ?? '') : (existing.maintenanceArea || '');
+          const updatedWInd = isZmmeSourceFile ? (item.warrantyUpdateIndicator ?? existing.warrantyUpdateIndicator ?? '') : (existing.warrantyUpdateIndicator || '');
+          const resolvedWCommit = isZmmeSourceFile
+            ? resolveZmme020WarrantyDates(item.installationDate || existing.installationDate, item.warrantyStartDate || existing.warrantyStartDate, item.warrantyEndDate || existing.warrantyEndDate)
+            : { warrantyStartDate: existing.warrantyStartDate || '', warrantyEndDate: existing.warrantyEndDate || '' };
+
           const fullRowValues = [
             existing.number,
             existing.timestamp ? getBangkokTimestamp(existing.timestamp) : getBangkokTimestamp(),
@@ -3535,7 +3842,7 @@ export default function AdminRegistrationSuite({
             item.city || existing.city,
             item.equipmentType || existing.equipmentType,
             item.manufacturer || existing.manufacturer,
-            item.country || existing.country,
+            normalizeCountryToFullName(item.country || existing.country),
             item.locationType || existing.locationType,
             item.substationName || existing.substationName,
             item.landmark || existing.landmark || 'Primary Feeder Line',
@@ -3546,30 +3853,39 @@ export default function AdminRegistrationSuite({
             updatedAa,
             item.productionMonth || existing.productionMonth || '',
             item.installationDate || existing.installationDate || '',
-            existing.wbs || '',
-            existing.businessType || '',
-            existing.costCenter || '',
-            existing.gistag || '',
-            existing.class || '',
-            existing.contractNumber || '',
-            existing.feeder || '',
-            existing.substationId || '',
-            existing.operateId || '',
-            existing.serialNumber || '',
-            existing.model || '',
-            existing.workOrder || '',
-            existing.size || '',
-            existing.assetValue || '',
+            item.wbs || existing.wbs || '',
+            item.businessType || existing.businessType || '',
+            item.costCenter || existing.costCenter || '',
+            item.gistag || existing.gistag || '',
+            item.class || existing.class || '',
+            item.contractNumber || existing.contractNumber || '',
+            item.feeder || existing.feeder || '',
+            item.substationId || existing.substationId || '',
+            item.operateId || existing.operateId || '',
+            item.serialNumber || existing.serialNumber || '',
+            item.model || existing.model || '',
+            item.workOrder || existing.workOrder || '',
+            item.size || existing.size || '',
+            item.assetValue || existing.assetValue || '',
             existing.equipmentId || '',
             updatedQr,
-            updatedPhase
+            updatedPhase,
+            resolvedMethodForRow,
+            updatedMatCode,
+            updatedBatch,
+            updatedPoNum,
+            updatedPoItem,
+            updatedMaintArea,
+            updatedWInd,
+            resolvedWCommit.warrantyStartDate,
+            resolvedWCommit.warrantyEndDate
           ];
 
           if (!batchUpdatesBySheet[match.spreadsheetId]) {
             batchUpdatesBySheet[match.spreadsheetId] = [];
           }
           batchUpdatesBySheet[match.spreadsheetId].push({
-            range: `'General Information'!A${match.rowIndex}:AI${match.rowIndex}`,
+            range: `'General Information'!A${match.rowIndex}:AR${match.rowIndex}`,
             values: [fullRowValues]
           });
         }
@@ -3783,7 +4099,7 @@ export default function AdminRegistrationSuite({
                 item.city,
                 item.equipmentType,
                 item.manufacturer,
-                item.country,
+                normalizeCountryToFullName(item.country),
                 item.locationType,
                 item.substationName,
                 item.landmark,
@@ -3875,7 +4191,7 @@ export default function AdminRegistrationSuite({
             editingAsset.city,
             editingAsset.equipmentType,
             editingAsset.manufacturer || 'Prysmian Group',
-            editingAsset.country || 'Thailand',
+            normalizeCountryToFullName(editingAsset.country || 'Thailand'),
             editingAsset.locationType,
             editingAsset.substationName || 'Main Station',
             editingAsset.landmark || 'No landmarks',
@@ -3902,10 +4218,19 @@ export default function AdminRegistrationSuite({
             editingAsset.assetValue || 'N/A',
             updatedEquipmentId,
             editingAsset.qrDocument || '',
-            editingAsset.phase || ''
+            editingAsset.phase || '',
+            normalizeRegistrationMethod(editingAsset.registrationMethod),
+            editingAsset.materialCode || '',
+            editingAsset.batch || '',
+            editingAsset.poNumber || '',
+            editingAsset.poItem || '',
+            editingAsset.maintenanceArea || '',
+            editingAsset.warrantyUpdateIndicator || '',
+            editingAsset.warrantyStartDate || '',
+            editingAsset.warrantyEndDate || ''
           ];
 
-          await updateSheetRow(activeToken, targetSheetId, 'General Information', mappings.genRowIndex, generalRow, 'A:AI');
+          await updateSheetRow(activeToken, targetSheetId, 'General Information', mappings.genRowIndex, generalRow, 'A:AR');
           
           // Update engineering row if present
           if (mappings.engRowIndex > 0) {
@@ -4027,6 +4352,102 @@ export default function AdminRegistrationSuite({
           </button>
         </div>
       </div>
+
+      {/* Active Registration Mode Bar (ZPMC001 vs ZMME020) */}
+      {activeSubTab === 'register' && (
+        <div
+          className={`rounded-2xl border px-4 py-3 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 transition-colors ${
+            isZmme020Active
+              ? 'bg-teal-50/80 border-teal-200'
+              : 'bg-purple-50/70 border-purple-200'
+          }`}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                isZmme020Active ? 'bg-teal-700 text-white' : 'bg-purple-900 text-white'
+              }`}
+            >
+              <Layers className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[10px] font-black uppercase tracking-wider text-gray-500">
+                  Active Registration Mode
+                </span>
+                <span
+                  className={`text-[11px] font-black font-mono px-2 py-0.5 rounded-md ${
+                    isZmme020Active
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-purple-900 text-white'
+                  }`}
+                >
+                  {isZmme020Active ? REG_METHOD_ZMME020 : REG_METHOD_ZPMC001}
+                </span>
+              </div>
+              <p className="text-[11px] text-gray-600 mt-0.5">
+                {isZmme020Active
+                  ? 'SAP ZMME020 SerData workflow: enforces 538-brand SAP Library, 42-col mixed CSV template, stacked S+C ANSI .txt output, and Google Sheets Cols AJ–AR.'
+                  : 'Standard legacy ZPMC001 workflow: 33-col CSV template, UTF-8 SAP .txt output, and tags registered rows as ZPMC001 (No SerData).'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowRegistrationModeModal(true)}
+              className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-colors cursor-pointer flex items-center gap-1.5 ${
+                isZmme020Active
+                  ? 'bg-white border-teal-300 text-teal-900 hover:bg-teal-100/70'
+                  : 'bg-white border-purple-300 text-purple-900 hover:bg-purple-100/70'
+              }`}
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+              Switch Mode
+            </button>
+            <button
+              type="button"
+              onClick={handleManualSyncZmme020Schema}
+              disabled={isSyncingZmme020Schema}
+              className="px-3 py-1.5 rounded-xl text-[11px] font-bold bg-white border border-gray-200 text-gray-700 hover:bg-gray-50 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+              title="Ensure Columns AJ–AR exist across all 12 regional Google Sheets and tag existing rows as ZPMC001 (No SerData)"
+            >
+              <Database className={`w-3.5 h-3.5 text-teal-700 ${isSyncingZmme020Schema ? 'animate-spin' : ''}`} />
+              {isSyncingZmme020Schema ? 'Syncing 12 Sheets...' : 'Sync Schema (AJ–AR)'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {schemaSyncBanner && (() => {
+        const isErr = schemaSyncBanner.startsWith('ERROR:');
+        return (
+          <div
+            className={`px-4 py-2.5 rounded-xl border flex items-center justify-between gap-3 text-[11px] font-semibold ${
+              isErr
+                ? 'bg-red-50 border-red-300 text-red-900'
+                : 'bg-teal-50 border-teal-200 text-teal-900'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              {isErr ? (
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-teal-700 shrink-0" />
+              )}
+              <span>{isErr ? schemaSyncBanner.replace(/^ERROR:\s*/, '') : schemaSyncBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSchemaSyncBanner(null)}
+              className={isErr ? 'text-red-600 hover:text-red-900 cursor-pointer' : 'text-teal-600 hover:text-teal-900 cursor-pointer'}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        );
+      })()}
 
       {commitSuccess && (
         <div className="bg-emerald-50 border border-emerald-100 p-4 rounded-xl flex items-center gap-3 text-emerald-800 text-xs font-semibold shadow-xs">
@@ -4200,8 +4621,14 @@ export default function AdminRegistrationSuite({
             {/* Option 1 Review Panel */}
             {selectedCsvOption === 1 && (() => {
               const option1IntegrityList = option1ReviewList.map(rec => evaluateCsvRecordIntegrity(rec));
-              const totalOption1Errors = option1IntegrityList.reduce((sum, item) => sum + item.errorCount, 0);
-              const rowsWithOption1Errors = option1IntegrityList.filter(item => item.hasErrors).length;
+              const option1ZmmeList = option1ReviewList.map(rec => evaluateZmme020RowValidation(rec));
+              const totalOption1Errors = option1IntegrityList.reduce(
+                (sum, item, idx) => sum + item.errorCount + (option1ZmmeList[idx]?.errorCount || 0),
+                0
+              );
+              const rowsWithOption1Errors = option1IntegrityList.filter(
+                (item, idx) => item.hasErrors || Boolean(option1ZmmeList[idx]?.hasErrors)
+              ).length;
 
               const updateOption1FieldInline = (rIdx: number, fieldKey: string, rawNewVal: string) => {
                 setOption1ReviewList(prev => {
@@ -4353,13 +4780,17 @@ export default function AdminRegistrationSuite({
                       <div className="max-h-[440px] overflow-y-auto space-y-3 border border-purple-100 rounded-2xl p-3 bg-purple-50/20">
                         {option1ReviewList.map((rec, rIdx) => {
                           const integrity = option1IntegrityList[rIdx];
+                          const zmmeVal = option1ZmmeList[rIdx];
+                          const rowHasErrors = integrity.hasErrors || Boolean(zmmeVal?.hasErrors);
+                          const rowErrorCount = integrity.errorCount + (zmmeVal?.errorCount || 0);
+                          const showZmmeRow = isZmme020Active || isZmme020Method(rec.registrationMethod);
                           const validCitiesForArea = PEA_AREA_CITIES[rec.area] || [];
 
                           return (
                             <div
                               key={rIdx}
                               className={`bg-white border p-3.5 rounded-2xl text-[10px] space-y-2.5 shadow-2xs transition-all ${
-                                integrity.hasErrors ? 'border-red-300 ring-1 ring-red-200' : 'border-gray-100'
+                                rowHasErrors ? 'border-red-300 ring-1 ring-red-200' : 'border-gray-100'
                               }`}
                             >
                               {/* Top Bar */}
@@ -4368,10 +4799,17 @@ export default function AdminRegistrationSuite({
                                   <span className="font-mono text-purple-900 bg-purple-50 px-2 py-0.5 rounded font-black">Row #{rec.rowNum}</span>
                                   <span className="font-black text-gray-900 text-xs">{rec.equipmentType || 'N/A'}</span>
                                   <span className="bg-purple-100 text-purple-800 px-2 py-0.5 rounded font-bold">{rec.voltageLevel || 'N/A'} kV</span>
-                                  {integrity.hasErrors && (
+                                  <span
+                                    className={`px-2 py-0.5 rounded font-mono font-bold text-[9px] ${
+                                      showZmmeRow ? 'bg-teal-100 text-teal-900' : 'bg-gray-100 text-gray-700'
+                                    }`}
+                                  >
+                                    {showZmmeRow ? REG_METHOD_ZMME020 : REG_METHOD_ZPMC001}
+                                  </span>
+                                  {rowHasErrors && (
                                     <span className="bg-red-50 text-red-600 border border-red-200 px-2 py-0.5 rounded font-bold text-[9px] flex items-center gap-1">
                                       <AlertTriangle className="w-3 h-3 text-red-500" />
-                                      {integrity.errorCount} field{integrity.errorCount > 1 ? 's' : ''} require correction
+                                      {rowErrorCount} field{rowErrorCount > 1 ? 's' : ''} require correction
                                     </span>
                                   )}
                                 </div>
@@ -4570,7 +5008,17 @@ export default function AdminRegistrationSuite({
                                 {/* 15. Model */}
                                 <div><span className="text-gray-400 font-semibold block">15. Model:</span> <span className="font-bold text-gray-800">{rec.model || 'N/A'}</span></div>
                                 {/* 16. Country of Origin */}
-                                <div><span className="text-gray-400 font-semibold block">16. Country of Origin:</span> <span className="font-bold text-gray-800">{rec.country || 'N/A'}</span></div>
+                                <div>
+                                  <span className="text-gray-400 font-semibold block">16. Country of Origin:</span>{' '}
+                                  <span className="font-bold text-gray-800">
+                                    {normalizeCountryToFullName(rec.country) || 'N/A'}
+                                  </span>
+                                  {normalizeCountryToIso2(rec.country) && (
+                                    <span className="ml-1 text-[10px] font-mono text-teal-700">
+                                      ({normalizeCountryToIso2(rec.country)})
+                                    </span>
+                                  )}
+                                </div>
 
                                 {/* 17. Production Month (Rule 6: 13 values N/A, 1..12) */}
                                 <div className={!integrity.productionMonthValid ? 'border-2 border-red-500 bg-red-50/90 rounded-lg p-2 shadow-2xs' : ''}>
@@ -4711,6 +5159,77 @@ export default function AdminRegistrationSuite({
                                 {/* 32. Phase (Col AI) */}
                                 <div><span className="text-gray-400 font-semibold block">32. Phase (Col AI):</span> <span className="font-bold font-mono text-purple-800">{rec.phase || '[Blank]'}</span></div>
                               </div>
+
+                              {/* ZMME020 SerData & SAP Brand/Model Verification Strip */}
+                              {showZmmeRow && (() => {
+                                const wDates = resolveZmme020WarrantyDates(rec.installationDate, rec.warrantyStartDate, rec.warrantyEndDate);
+                                return (
+                                  <div className={`rounded-xl border p-2.5 space-y-2 ${zmmeVal?.hasErrors ? 'bg-red-50/60 border-red-300' : 'bg-teal-50/50 border-teal-200'}`}>
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <span className="text-[10px] font-black uppercase tracking-wider text-teal-900">
+                                        ZMME020 SerData & SAP Library (Cols AJ–AR)
+                                      </span>
+                                      {zmmeVal?.hasErrors ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingOption1Item({ index: rIdx, data: { ...rec } })}
+                                          className="text-[9px] font-bold bg-red-600 hover:bg-red-700 text-white px-2 py-0.5 rounded cursor-pointer"
+                                        >
+                                          Fix SAP Brand / SerData
+                                        </button>
+                                      ) : (
+                                        <span className="text-[9px] font-bold text-emerald-800 bg-emerald-100 border border-emerald-200 px-2 py-0.5 rounded flex items-center gap-1">
+                                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                          SAP Brand & SerData Valid
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                                      <div className={zmmeVal?.materialCodeError ? 'border border-red-400 bg-white rounded p-1' : ''}>
+                                        <span className="text-teal-700/80 font-semibold block">Material Code (AK):</span>
+                                        <span className="font-bold font-mono text-gray-900">{rec.materialCode || '[Missing *]'}</span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Batch (AL):</span>
+                                        <span className="font-bold font-mono text-gray-800">{rec.batch || '[Blank]'}</span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">PO / Item (AM–AN):</span>
+                                        <span className="font-bold font-mono text-gray-800">
+                                          {rec.poNumber ? `${rec.poNumber}${rec.poItem ? ` / ${rec.poItem}` : ''}` : '[Blank]'}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Maint. Area (AO):</span>
+                                        <span className="font-bold font-mono text-gray-800">{rec.maintenanceArea || rec.area || '[Blank]'}</span>
+                                      </div>
+                                      <div className={zmmeVal?.brandError || zmmeVal?.modelError ? 'border border-red-400 bg-white rounded p-1 col-span-2' : 'col-span-2'}>
+                                        <span className="text-teal-700/80 font-semibold block">SAP Brand / Model:</span>
+                                        <span className="font-bold font-mono text-gray-900">
+                                          {rec.manufacturer || '[Blank]'} / {rec.model || '[Blank]'}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Warranty Start–End (AQ–AR):</span>
+                                        <span className="font-bold font-mono tabular-nums text-gray-900">
+                                          {wDates.warrantyStartDate || 'N/A'} → {wDates.warrantyEndDate || 'N/A'}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Warranty Flag (AP):</span>
+                                        <span className="font-bold font-mono text-gray-800">{rec.warrantyUpdateIndicator || '[Blank]'}</span>
+                                      </div>
+                                    </div>
+                                    {zmmeVal?.hasErrors && (
+                                      <div className="text-[10px] text-red-700 font-semibold space-y-0.5 border-t border-red-200 pt-1.5">
+                                        {zmmeVal.materialCodeError && <div>• {zmmeVal.materialCodeError}</div>}
+                                        {zmmeVal.brandError && <div>• {zmmeVal.brandError}</div>}
+                                        {zmmeVal.modelError && <div>• {zmmeVal.modelError}</div>}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </div>
                           );
                         })}
@@ -4758,9 +5277,20 @@ export default function AdminRegistrationSuite({
 
             {/* Option 2 Review Panel */}
             {selectedCsvOption === 2 && (() => {
+              const option2IsZmmeOrigin = Boolean(detectedCsvOrigin && detectedCsvOrigin.origin !== 'ZPMC001');
               const option2IntegrityList = option2ReviewList.map(rec => evaluateCsvRecordIntegrity(rec));
-              const totalOption2Errors = option2IntegrityList.reduce((sum, item) => sum + item.errorCount, 0);
-              const rowsWithOption2Errors = option2IntegrityList.filter(item => item.hasErrors).length;
+              const option2ZmmeList = option2ReviewList.map(rec =>
+                option2IsZmmeOrigin || isZmme020Method(rec.registrationMethod)
+                  ? evaluateZmme020RowValidation({ ...rec, registrationMethod: REG_METHOD_ZMME020 })
+                  : { hasErrors: false, errorCount: 0, materialCodeError: undefined, brandError: undefined, modelError: undefined }
+              );
+              const totalOption2Errors = option2IntegrityList.reduce(
+                (sum, item, idx) => sum + item.errorCount + (option2ZmmeList[idx]?.errorCount || 0),
+                0
+              );
+              const rowsWithOption2Errors = option2IntegrityList.filter(
+                (item, idx) => item.hasErrors || Boolean(option2ZmmeList[idx]?.hasErrors)
+              ).length;
 
               const updateOption2FieldInline = (rIdx: number, fieldKey: string, rawNewVal: string) => {
                 setOption2ReviewList(prev => {
@@ -4846,8 +5376,25 @@ export default function AdminRegistrationSuite({
                 <div className="mt-6 pt-6 border-t border-gray-100 space-y-4">
                   <div className="flex flex-wrap justify-between items-center gap-2">
                     <div>
-                      <h4 className="text-xs font-black text-gray-900 uppercase">Option 2: ADS & AA Update Review Panel ({option2ReviewList.length} Records)</h4>
-                      <p className="text-[10px] text-gray-400">Verify extracted attributes, PEA numbers (Col J), Equipment Code ADS (Col F), and Account Asset AA (Col G) before updating.</p>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h4 className="text-xs font-black text-gray-900 uppercase">Option 2: ADS & AA Update Review Panel ({option2ReviewList.length} Records)</h4>
+                        {detectedCsvOrigin && (
+                          <span
+                            className={`text-[9px] font-black font-mono px-2 py-0.5 rounded border ${
+                              option2IsZmmeOrigin
+                                ? 'bg-teal-50 text-teal-900 border-teal-300'
+                                : 'bg-purple-50 text-purple-900 border-purple-200'
+                            }`}
+                          >
+                            Origin: {detectedCsvOrigin.label}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-gray-400">
+                        {option2IsZmmeOrigin
+                          ? 'Detected ZMME020 template: updates legacy columns (A–AI) and SerData columns (AJ–AR) to their exact database positions.'
+                          : 'Detected Legacy ZPMC001 template: updates legacy columns (A–AI) while preserving existing SerData values.'}
+                      </p>
                     </div>
                     <div className="flex items-center gap-2">
                       {!isLoadingOption2Review && totalOption2Errors > 0 && (
@@ -4888,13 +5435,17 @@ export default function AdminRegistrationSuite({
                       <div className="max-h-[440px] overflow-y-auto space-y-3 border border-purple-100 rounded-2xl p-3 bg-purple-50/20">
                         {option2ReviewList.map((rec, rIdx) => {
                           const integrity = option2IntegrityList[rIdx];
+                          const zmmeVal = option2ZmmeList[rIdx];
+                          const rowHasErrors = integrity.hasErrors || Boolean(zmmeVal?.hasErrors);
+                          const rowErrorCount = integrity.errorCount + (zmmeVal?.errorCount || 0);
+                          const showZmmeRow = option2IsZmmeOrigin || isZmme020Method(rec.registrationMethod);
                           const validCitiesForArea = PEA_AREA_CITIES[rec.area] || [];
 
                           return (
                             <div
                               key={rIdx}
                               className={`bg-white border p-3.5 rounded-2xl text-[10px] space-y-2.5 shadow-2xs transition-all ${
-                                integrity.hasErrors ? 'border-red-300 ring-1 ring-red-200' : 'border-gray-100'
+                                rowHasErrors ? 'border-red-300 ring-1 ring-red-200' : 'border-gray-100'
                               }`}
                             >
                               {/* Top Bar */}
@@ -4903,10 +5454,17 @@ export default function AdminRegistrationSuite({
                                   <span className="font-mono text-purple-900 bg-purple-50 px-2 py-0.5 rounded font-black">Row #{rec.rowNum}</span>
                                   <span className="font-black text-gray-900 text-xs">{rec.equipmentType || 'N/A'}</span>
                                   <span className="bg-purple-100 text-purple-800 px-2 py-0.5 rounded font-bold">{rec.voltageLevel || 'N/A'} kV</span>
-                                  {integrity.hasErrors && (
+                                  <span
+                                    className={`px-2 py-0.5 rounded font-mono font-bold text-[9px] ${
+                                      showZmmeRow ? 'bg-teal-100 text-teal-900' : 'bg-gray-100 text-gray-700'
+                                    }`}
+                                  >
+                                    {showZmmeRow ? REG_METHOD_ZMME020 : REG_METHOD_ZPMC001}
+                                  </span>
+                                  {rowHasErrors && (
                                     <span className="bg-red-50 text-red-600 border border-red-200 px-2 py-0.5 rounded font-bold text-[9px] flex items-center gap-1">
                                       <AlertTriangle className="w-3 h-3 text-red-500" />
-                                      {integrity.errorCount} field{integrity.errorCount > 1 ? 's' : ''} require correction
+                                      {rowErrorCount} field{rowErrorCount > 1 ? 's' : ''} require correction
                                     </span>
                                   )}
                                 </div>
@@ -5105,7 +5663,17 @@ export default function AdminRegistrationSuite({
                                 {/* 15. Model */}
                                 <div><span className="text-gray-400 font-semibold block">15. Model:</span> <span className="font-bold text-gray-800">{rec.model || 'N/A'}</span></div>
                                 {/* 16. Country of Origin */}
-                                <div><span className="text-gray-400 font-semibold block">16. Country of Origin:</span> <span className="font-bold text-gray-800">{rec.country || 'N/A'}</span></div>
+                                <div>
+                                  <span className="text-gray-400 font-semibold block">16. Country of Origin:</span>{' '}
+                                  <span className="font-bold text-gray-800">
+                                    {normalizeCountryToFullName(rec.country) || 'N/A'}
+                                  </span>
+                                  {normalizeCountryToIso2(rec.country) && (
+                                    <span className="ml-1 text-[10px] font-mono text-teal-700">
+                                      ({normalizeCountryToIso2(rec.country)})
+                                    </span>
+                                  )}
+                                </div>
 
                                 {/* 17. Production Month (Rule 6: 13 values N/A, 1..12) */}
                                 <div className={!integrity.productionMonthValid ? 'border-2 border-red-500 bg-red-50/90 rounded-lg p-2 shadow-2xs' : ''}>
@@ -5246,6 +5814,73 @@ export default function AdminRegistrationSuite({
                                 {/* 32. Phase (Col AI) */}
                                 <div><span className="text-gray-400 font-semibold block">32. Phase (Col AI):</span> <span className="font-bold font-mono text-purple-800">{rec.phase || '[Blank]'}</span></div>
                               </div>
+
+                              {/* ZMME020 SerData Strip for ZMME020-Origin Option 2 Updates */}
+                              {showZmmeRow && (() => {
+                                const wDates = resolveZmme020WarrantyDates(rec.installationDate, rec.warrantyStartDate, rec.warrantyEndDate);
+                                return (
+                                  <div className={`rounded-xl border p-2.5 space-y-2 ${zmmeVal?.hasErrors ? 'bg-red-50/60 border-red-300' : 'bg-teal-50/50 border-teal-200'}`}>
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <span className="text-[10px] font-black uppercase tracking-wider text-teal-900">
+                                        ZMME020 SerData Update (Cols AJ–AR)
+                                      </span>
+                                      {zmmeVal?.hasErrors ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingOption2Item({ index: rIdx, data: { ...rec } })}
+                                          className="text-[9px] font-bold bg-red-600 hover:bg-red-700 text-white px-2 py-0.5 rounded cursor-pointer"
+                                        >
+                                          Fix SAP Brand / SerData
+                                        </button>
+                                      ) : (
+                                        <span className="text-[9px] font-bold text-emerald-800 bg-emerald-100 border border-emerald-200 px-2 py-0.5 rounded flex items-center gap-1">
+                                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                          SAP Brand & SerData Valid
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Material Code (AK):</span>
+                                        <span className="font-bold font-mono text-gray-900">{rec.materialCode || '[Missing *]'}</span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Batch (AL):</span>
+                                        <span className="font-bold font-mono text-gray-800">{rec.batch || '[Blank]'}</span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">PO / Item (AM–AN):</span>
+                                        <span className="font-bold font-mono text-gray-800">
+                                          {rec.poNumber ? `${rec.poNumber}${rec.poItem ? ` / ${rec.poItem}` : ''}` : '[Blank]'}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Maint. Area (AO):</span>
+                                        <span className="font-bold font-mono text-gray-800">{rec.maintenanceArea || rec.area || '[Blank]'}</span>
+                                      </div>
+                                      <div className="col-span-2">
+                                        <span className="text-teal-700/80 font-semibold block">SAP Brand / Model:</span>
+                                        <span className="font-bold font-mono text-gray-900">{rec.manufacturer || '[Blank]'} / {rec.model || '[Blank]'}</span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Warranty (AQ–AR):</span>
+                                        <span className="font-bold font-mono tabular-nums text-gray-900">{wDates.warrantyStartDate || 'N/A'} → {wDates.warrantyEndDate || 'N/A'}</span>
+                                      </div>
+                                      <div>
+                                        <span className="text-teal-700/80 font-semibold block">Warranty Flag (AP):</span>
+                                        <span className="font-bold font-mono text-gray-800">{rec.warrantyUpdateIndicator || '[Blank]'}</span>
+                                      </div>
+                                    </div>
+                                    {zmmeVal?.hasErrors && (
+                                      <div className="text-[10px] text-red-700 font-semibold space-y-0.5 border-t border-red-200 pt-1.5">
+                                        {zmmeVal.materialCodeError && <div>• {zmmeVal.materialCodeError}</div>}
+                                        {zmmeVal.brandError && <div>• {zmmeVal.brandError}</div>}
+                                        {zmmeVal.modelError && <div>• {zmmeVal.modelError}</div>}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </div>
                           );
                         })}
@@ -5296,9 +5931,56 @@ export default function AdminRegistrationSuite({
           <div className="space-y-6">
             {/* CSV Bulk Importer */}
             <div className="bg-white rounded-3xl border border-gray-100 shadow-xs p-5">
-              <div className="border-b border-gray-100 pb-3 mb-4 flex justify-between items-center">
+              <div className="border-b border-gray-100 pb-3 mb-4 flex justify-between items-center gap-2">
                 <span className="text-xs font-black text-gray-900 uppercase">Bulk CSV File Import</span>
-                <span className="text-[9px] bg-purple-50 text-purple-700 px-2 py-0.5 rounded font-bold uppercase">2 Options</span>
+                <span
+                  className={`text-[9px] px-2 py-0.5 rounded font-bold uppercase font-mono ${
+                    isZmme020Active ? 'bg-teal-100 text-teal-900' : 'bg-purple-50 text-purple-700'
+                  }`}
+                >
+                  {isZmme020Active ? 'ZMME020' : 'ZPMC001'}
+                </span>
+              </div>
+
+              {/* Download Input CSV Template Action */}
+              <div className="mb-3.5 space-y-1.5">
+                {isZmme020Active ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleDownloadZmme020Template}
+                      className="w-full bg-teal-700 hover:bg-teal-800 text-white text-[11px] font-bold py-2.5 px-3 rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 text-teal-200 shrink-0" />
+                      Download ZMME020 Input Template (.csv)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadLegacyZpmcTemplate}
+                      className="w-full text-[10px] text-gray-500 hover:text-purple-800 font-semibold py-1 transition-colors cursor-pointer"
+                    >
+                      Need legacy format? Download ZPMC001 Template (.csv)
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleDownloadLegacyZpmcTemplate}
+                      className="w-full bg-purple-900 hover:bg-purple-800 text-white text-[11px] font-bold py-2.5 px-3 rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 text-purple-200 shrink-0" />
+                      Download ZPMC001 Legacy Template (.csv)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadZmme020Template}
+                      className="w-full text-[10px] text-gray-500 hover:text-teal-800 font-semibold py-1 transition-colors cursor-pointer"
+                    >
+                      Need SerData format? Download ZMME020 Template (.csv)
+                    </button>
+                  </>
+                )}
               </div>
 
               {/* Upload Stage */}
@@ -5312,7 +5994,11 @@ export default function AdminRegistrationSuite({
                     parseCSVFile(e.dataTransfer.files[0]);
                   }
                 }}
-                className="border-2 border-dashed border-gray-200 bg-gray-50 hover:bg-gray-50/50 rounded-2xl p-5 flex flex-col items-center justify-center text-center transition-all cursor-pointer"
+                className={`border-2 border-dashed rounded-2xl p-5 flex flex-col items-center justify-center text-center transition-all cursor-pointer ${
+                  isZmme020Active
+                    ? 'border-teal-200 bg-teal-50/30 hover:bg-teal-50/60'
+                    : 'border-gray-200 bg-gray-50 hover:bg-gray-50/50'
+                }`}
                 onClick={() => document.getElementById('file-upload-input')?.click()}
               >
                 <input
@@ -5326,7 +6012,7 @@ export default function AdminRegistrationSuite({
                     }
                   }}
                 />
-                <UploadCloud className="w-10 h-10 text-purple-700 mb-2.5" />
+                <UploadCloud className={`w-10 h-10 mb-2.5 ${isZmme020Active ? 'text-teal-700' : 'text-purple-700'}`} />
                 <span className="text-xs font-bold text-gray-700">
                   {csvFileObj ? csvFileObj.name : 'Drag CSV file here or click to select'}
                 </span>
@@ -5335,8 +6021,56 @@ export default function AdminRegistrationSuite({
                     {csvParsedRows.length - 1} Valid Assets Detected (Stopped at empty row)
                   </span>
                 )}
-                <p className="text-[9px] text-gray-400 mt-1">Supports standard CSV file format with headers</p>
+                <p className="text-[9px] text-gray-400 mt-1">
+                  Auto-detects ZPMC001 Legacy vs ZMME020 SerData templates
+                </p>
               </div>
+
+              {/* Auto-Detected CSV Template Origin Banner */}
+              {detectedCsvOrigin && (
+                <div
+                  className={`mt-3 rounded-xl border p-3 text-[11px] space-y-1.5 ${
+                    detectedCsvOrigin.origin === 'ZPMC001'
+                      ? 'bg-purple-50/70 border-purple-200 text-purple-950'
+                      : 'bg-teal-50/80 border-teal-300 text-teal-950'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-black uppercase text-[10px] tracking-wider">
+                      Template Origin Detected
+                    </span>
+                    <span className="font-mono font-bold text-[10px] px-1.5 py-0.5 rounded bg-white border border-current/20">
+                      {detectedCsvOrigin.origin === 'ZPMC001' ? 'ZPMC001' : 'ZMME020'}
+                    </span>
+                  </div>
+                  <p className="text-[10px] leading-snug opacity-90">
+                    {detectedCsvOrigin.label}
+                    {detectedCsvOrigin.matchedSerDataHeaders.length > 0 && (
+                      <> ({detectedCsvOrigin.matchedSerDataHeaders.length} SerData headers mapped)</>
+                    )}
+                  </p>
+                  {((detectedCsvOrigin.origin === 'ZPMC001' && isZmme020Active) ||
+                    (detectedCsvOrigin.origin !== 'ZPMC001' && !isZmme020Active)) && (
+                    <div className="pt-1.5 border-t border-amber-300/60 space-y-1.5">
+                      <p className="text-[10px] font-bold text-amber-800 flex items-start gap-1">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                        <span>
+                          Uploaded file is {detectedCsvOrigin.origin === 'ZPMC001' ? 'Legacy ZPMC001' : 'ZMME020 SerData'}, but active mode is {registrationMode}.
+                        </span>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRegistrationMode(detectedCsvOrigin.origin === 'ZPMC001' ? 'ZPMC001' : 'ZMME020')
+                        }
+                        className="w-full bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold py-1.5 px-2.5 rounded-lg cursor-pointer transition-colors"
+                      >
+                        Switch Active Mode to {detectedCsvOrigin.origin === 'ZPMC001' ? 'ZPMC001 (No SerData)' : 'ZMME020 (With SerData)'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Validation Feedback */}
               {validationErrors.length > 0 && (
@@ -5735,26 +6469,57 @@ export default function AdminRegistrationSuite({
                 />
               </div>
 
-              <div className="flex flex-col gap-1">
-                <label className="text-[9px] font-bold text-gray-400 uppercase">8. Manufacturer (Col M)</label>
-                <input
-                  type="text"
-                  value={editingOption1Item.data.manufacturer || ''}
-                  onChange={e => {
-                    const newM = e.target.value;
-                    const defC = getDefaultCountryForManufacturer(newM);
-                    setEditingOption1Item({
-                      ...editingOption1Item,
-                      data: {
-                        ...editingOption1Item.data,
-                        manufacturer: newM,
-                        country: editingOption1Item.data.country || defC || ''
-                      }
-                    });
-                  }}
-                  className="w-full bg-gray-50 border border-gray-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
-                />
-              </div>
+              {isZmme020Active || isZmme020Method(editingOption1Item.data.registrationMethod) ? (
+                <div className="sm:col-span-2 bg-teal-50/50 border border-teal-200 rounded-xl p-2.5">
+                  <SapBrandModelPicker
+                    brand={editingOption1Item.data.manufacturer || ''}
+                    model={editingOption1Item.data.model || ''}
+                    brandLabel="8. Product Brand / Manufacturer (SAP Library - Col M)"
+                    modelLabel="16. Model (SAP Library - Col N)"
+                    brandError={evaluateZmme020RowValidation(editingOption1Item.data).brandError}
+                    modelError={evaluateZmme020RowValidation(editingOption1Item.data).modelError}
+                    onBrandChange={(newBrand, autoModel) => {
+                      const defC = getDefaultCountryForManufacturer(newBrand);
+                      setEditingOption1Item({
+                        ...editingOption1Item,
+                        data: {
+                          ...editingOption1Item.data,
+                          manufacturer: newBrand,
+                          model: autoModel !== undefined ? autoModel : editingOption1Item.data.model,
+                          country: editingOption1Item.data.country || defC || ''
+                        }
+                      });
+                    }}
+                    onModelChange={(newModel) =>
+                      setEditingOption1Item({
+                        ...editingOption1Item,
+                        data: { ...editingOption1Item.data, model: newModel }
+                      })
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1">
+                  <label className="text-[9px] font-bold text-gray-400 uppercase">8. Manufacturer (Col M)</label>
+                  <input
+                    type="text"
+                    value={editingOption1Item.data.manufacturer || ''}
+                    onChange={e => {
+                      const newM = e.target.value;
+                      const defC = getDefaultCountryForManufacturer(newM);
+                      setEditingOption1Item({
+                        ...editingOption1Item,
+                        data: {
+                          ...editingOption1Item.data,
+                          manufacturer: newM,
+                          country: editingOption1Item.data.country || defC || ''
+                        }
+                      });
+                    }}
+                    className="w-full bg-gray-50 border border-gray-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
+                  />
+                </div>
+              )}
 
               <div className="flex flex-col gap-1">
                 <label className="text-[9px] font-bold text-gray-400 uppercase">9. Substation Name (Col R)</label>
@@ -5816,24 +6581,41 @@ export default function AdminRegistrationSuite({
                 />
               </div>
 
-              <div className="flex flex-col gap-1">
-                <label className="text-[9px] font-bold text-gray-400 uppercase">16. Model (Col N)</label>
-                <input
-                  type="text"
-                  value={editingOption1Item.data.model || ''}
-                  onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, model: e.target.value } })}
-                  className="w-full bg-gray-50 border border-gray-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
-                />
-              </div>
+              {!(isZmme020Active || isZmme020Method(editingOption1Item.data.registrationMethod)) && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-[9px] font-bold text-gray-400 uppercase">16. Model (Col N)</label>
+                  <input
+                    type="text"
+                    value={editingOption1Item.data.model || ''}
+                    onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, model: e.target.value } })}
+                    className="w-full bg-gray-50 border border-gray-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
+                  />
+                </div>
+              )}
 
               <div className="flex flex-col gap-1">
-                <label className="text-[9px] font-bold text-gray-400 uppercase">17. Country of Origin (Col O)</label>
-                <input
-                  type="text"
-                  value={editingOption1Item.data.country || ''}
-                  onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, country: e.target.value } })}
+                <label className="text-[9px] font-bold text-gray-400 uppercase">17. Country of Origin (Col O — Stored as Full Name, Exported as ISO-2)</label>
+                <select
+                  value={normalizeCountryToFullName(editingOption1Item.data.country || '')}
+                  onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, country: normalizeCountryToFullName(e.target.value) } })}
                   className="w-full bg-gray-50 border border-gray-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
-                />
+                >
+                  <option value="">-- Select Country --</option>
+                  {editingOption1Item.data.country &&
+                    !COUNTRIES_OF_ORIGIN.includes(normalizeCountryToFullName(editingOption1Item.data.country)) && (
+                      <option value={normalizeCountryToFullName(editingOption1Item.data.country)}>
+                        {normalizeCountryToFullName(editingOption1Item.data.country)}
+                      </option>
+                    )}
+                  {COUNTRIES_OF_ORIGIN.map((c) => {
+                    const iso = normalizeCountryToIso2(c);
+                    return (
+                      <option key={c} value={c}>
+                        {iso ? `${c} (${iso})` : c}
+                      </option>
+                    );
+                  })}
+                </select>
               </div>
 
               <div className="flex flex-col gap-1">
@@ -5891,7 +6673,20 @@ export default function AdminRegistrationSuite({
                 <input
                   type="text"
                   value={editingOption1Item.data.installationDate || ''}
-                  onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, installationDate: e.target.value } })}
+                  onChange={e => {
+                    const nextDate = e.target.value;
+                    const nextW = resolveZmme020WarrantyDates(nextDate);
+                    setEditingOption1Item({
+                      ...editingOption1Item,
+                      data: {
+                        ...editingOption1Item.data,
+                        installationDate: nextDate,
+                        ...(isZmme020Active && !editingOption1Item.data.warrantyStartDate
+                          ? { warrantyStartDate: nextW.warrantyStartDate, warrantyEndDate: nextW.warrantyEndDate }
+                          : {})
+                      }
+                    });
+                  }}
                   className="w-full bg-gray-50 border border-gray-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
                 />
               </div>
@@ -6001,6 +6796,102 @@ export default function AdminRegistrationSuite({
                   ))}
                 </select>
               </div>
+
+              {(isZmme020Active || isZmme020Method(editingOption1Item.data.registrationMethod)) && (
+                <div className="sm:col-span-2 mt-2 bg-teal-50/60 border border-teal-200 rounded-2xl p-3.5 space-y-3">
+                  <div className="flex items-center justify-between border-b border-teal-200/80 pb-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-teal-900">
+                      ZMME020 SerData & Warranty Fields (Cols AJ–AR)
+                    </span>
+                    <span className="text-[9px] font-mono font-bold bg-teal-700 text-white px-2 py-0.5 rounded">
+                      {REG_METHOD_ZMME020}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Material Code (Col AK) *</label>
+                      <input
+                        type="text"
+                        value={editingOption1Item.data.materialCode || ''}
+                        onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, materialCode: e.target.value } })}
+                        placeholder="e.g. 1020150215"
+                        className="w-full bg-white border border-teal-300 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Batch (Col AL)</label>
+                      <input
+                        type="text"
+                        value={editingOption1Item.data.batch || ''}
+                        onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, batch: e.target.value } })}
+                        placeholder="Optional batch code"
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">PO Number (Col AM)</label>
+                      <input
+                        type="text"
+                        value={editingOption1Item.data.poNumber || ''}
+                        onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, poNumber: e.target.value } })}
+                        placeholder="e.g. 3003373712"
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">PO Item (Col AN)</label>
+                      <input
+                        type="text"
+                        value={editingOption1Item.data.poItem || ''}
+                        onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, poItem: e.target.value } })}
+                        placeholder="e.g. 10"
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Maintenance Area (Col AO)</label>
+                      <input
+                        type="text"
+                        value={editingOption1Item.data.maintenanceArea || ''}
+                        onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, maintenanceArea: e.target.value } })}
+                        placeholder="e.g. C2 (defaults to PEA Area)"
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Warranty Update Indicator (Col AP)</label>
+                      <select
+                        value={editingOption1Item.data.warrantyUpdateIndicator || ''}
+                        onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, warrantyUpdateIndicator: e.target.value } })}
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      >
+                        <option value="">Blank (Standard New Record)</option>
+                        <option value="X">X (Update Warranty)</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Warranty Start Date (Col AQ)</label>
+                      <input
+                        type="text"
+                        value={editingOption1Item.data.warrantyStartDate || ''}
+                        onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, warrantyStartDate: e.target.value } })}
+                        placeholder="YYYYMMDD (auto from Install Date)"
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono tabular-nums font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Warranty End Date (Col AR)</label>
+                      <input
+                        type="text"
+                        value={editingOption1Item.data.warrantyEndDate || ''}
+                        onChange={e => setEditingOption1Item({ ...editingOption1Item, data: { ...editingOption1Item.data, warrantyEndDate: e.target.value } })}
+                        placeholder="YYYYMMDD (auto +1yr - 1d)"
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono tabular-nums font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex gap-2 pt-2 border-t border-gray-100">
@@ -6013,7 +6904,10 @@ export default function AdminRegistrationSuite({
               <button
                 onClick={() => {
                   const updated = [...option1ReviewList];
-                  updated[editingOption1Item.index] = editingOption1Item.data;
+                  updated[editingOption1Item.index] = {
+                    ...editingOption1Item.data,
+                    country: normalizeCountryToFullName(editingOption1Item.data.country)
+                  };
                   setOption1ReviewList(updated);
                   setEditingOption1Item(null);
                 }}
@@ -6119,15 +7013,45 @@ export default function AdminRegistrationSuite({
                 />
               </div>
 
-              <div className="flex flex-col gap-1">
-                <label className="text-[9px] font-bold text-gray-400 uppercase">8. Manufacturer (Col M)</label>
-                <input
-                  type="text"
-                  value={editingOption2Item.data.manufacturer || ''}
-                  onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, manufacturer: e.target.value } })}
-                  className="w-full bg-gray-50 border border-gray-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
-                />
-              </div>
+              {((detectedCsvOrigin && detectedCsvOrigin.origin !== 'ZPMC001') ||
+                isZmme020Method(editingOption2Item.data.registrationMethod)) ? (
+                <div className="sm:col-span-2 bg-teal-50/50 border border-teal-200 rounded-xl p-2.5">
+                  <SapBrandModelPicker
+                    brand={editingOption2Item.data.manufacturer || ''}
+                    model={editingOption2Item.data.model || ''}
+                    brandLabel="8. Product Brand / Manufacturer (SAP Library - Col M)"
+                    modelLabel="Model (SAP Library - Col N)"
+                    brandError={evaluateZmme020RowValidation({ ...editingOption2Item.data, registrationMethod: REG_METHOD_ZMME020 }).brandError}
+                    modelError={evaluateZmme020RowValidation({ ...editingOption2Item.data, registrationMethod: REG_METHOD_ZMME020 }).modelError}
+                    onBrandChange={(newBrand, autoModel) =>
+                      setEditingOption2Item({
+                        ...editingOption2Item,
+                        data: {
+                          ...editingOption2Item.data,
+                          manufacturer: newBrand,
+                          model: autoModel !== undefined ? autoModel : editingOption2Item.data.model
+                        }
+                      })
+                    }
+                    onModelChange={(newModel) =>
+                      setEditingOption2Item({
+                        ...editingOption2Item,
+                        data: { ...editingOption2Item.data, model: newModel }
+                      })
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1">
+                  <label className="text-[9px] font-bold text-gray-400 uppercase">8. Manufacturer (Col M)</label>
+                  <input
+                    type="text"
+                    value={editingOption2Item.data.manufacturer || ''}
+                    onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, manufacturer: e.target.value } })}
+                    className="w-full bg-gray-50 border border-gray-200 rounded-lg py-1.5 px-3 font-semibold text-gray-700 focus:outline-hidden focus:border-purple-600 focus:bg-white"
+                  />
+                </div>
+              )}
 
               <div className="flex flex-col gap-1">
                 <label className="text-[9px] font-bold text-gray-400 uppercase">9. Substation Name (Col R)</label>
@@ -6184,6 +7108,96 @@ export default function AdminRegistrationSuite({
                   ))}
                 </select>
               </div>
+
+              {((detectedCsvOrigin && detectedCsvOrigin.origin !== 'ZPMC001') ||
+                isZmme020Method(editingOption2Item.data.registrationMethod)) && (
+                <div className="sm:col-span-2 mt-2 bg-teal-50/60 border border-teal-200 rounded-2xl p-3.5 space-y-3">
+                  <div className="flex items-center justify-between border-b border-teal-200/80 pb-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-teal-900">
+                      ZMME020 SerData & Warranty Fields (Cols AJ–AR)
+                    </span>
+                    <span className="text-[9px] font-mono font-bold bg-teal-700 text-white px-2 py-0.5 rounded">
+                      {REG_METHOD_ZMME020}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Material Code (Col AK) *</label>
+                      <input
+                        type="text"
+                        value={editingOption2Item.data.materialCode || ''}
+                        onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, materialCode: e.target.value } })}
+                        className="w-full bg-white border border-teal-300 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Batch (Col AL)</label>
+                      <input
+                        type="text"
+                        value={editingOption2Item.data.batch || ''}
+                        onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, batch: e.target.value } })}
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">PO Number (Col AM)</label>
+                      <input
+                        type="text"
+                        value={editingOption2Item.data.poNumber || ''}
+                        onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, poNumber: e.target.value } })}
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">PO Item (Col AN)</label>
+                      <input
+                        type="text"
+                        value={editingOption2Item.data.poItem || ''}
+                        onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, poItem: e.target.value } })}
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Maintenance Area (Col AO)</label>
+                      <input
+                        type="text"
+                        value={editingOption2Item.data.maintenanceArea || ''}
+                        onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, maintenanceArea: e.target.value } })}
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Warranty Update Indicator (Col AP)</label>
+                      <select
+                        value={editingOption2Item.data.warrantyUpdateIndicator || ''}
+                        onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, warrantyUpdateIndicator: e.target.value } })}
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      >
+                        <option value="">Blank (Standard)</option>
+                        <option value="X">X (Update Warranty)</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Warranty Start Date (Col AQ)</label>
+                      <input
+                        type="text"
+                        value={editingOption2Item.data.warrantyStartDate || ''}
+                        onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, warrantyStartDate: e.target.value } })}
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono tabular-nums font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label className="text-[9px] font-bold text-teal-800 uppercase">Warranty End Date (Col AR)</label>
+                      <input
+                        type="text"
+                        value={editingOption2Item.data.warrantyEndDate || ''}
+                        onChange={e => setEditingOption2Item({ ...editingOption2Item, data: { ...editingOption2Item.data, warrantyEndDate: e.target.value } })}
+                        className="w-full bg-white border border-teal-200 rounded-lg py-1.5 px-3 font-mono tabular-nums font-semibold text-gray-800 focus:outline-hidden focus:border-teal-600"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex gap-2 pt-2 border-t border-gray-100">
@@ -6196,7 +7210,10 @@ export default function AdminRegistrationSuite({
               <button
                 onClick={() => {
                   const updated = [...option2ReviewList];
-                  updated[editingOption2Item.index] = editingOption2Item.data;
+                  updated[editingOption2Item.index] = {
+                    ...editingOption2Item.data,
+                    country: normalizeCountryToFullName(editingOption2Item.data.country)
+                  };
                   setOption2ReviewList(updated);
                   setEditingOption2Item(null);
                 }}
@@ -6221,23 +7238,35 @@ export default function AdminRegistrationSuite({
               <X className="w-5 h-5" />
             </button>
 
-            <div className="flex items-center gap-3.5 border-b border-gray-100 pb-4">
-              <div className="p-3 bg-purple-50 text-purple-700 rounded-2xl shrink-0">
-                <FileSpreadsheet className="w-7 h-7 text-purple-700" />
-              </div>
-              <div>
-                <span className="text-[10px] font-black uppercase tracking-wider text-purple-700 block">
-                  Export Confirmation {selectedCsvOption === 2 ? '(Option 2: Update ADS & AA)' : '(Option 1: Registration)'}
-                </span>
-                <h3 className="text-base font-black text-gray-900 leading-tight">
-                  Download Export Files (CSV & SAP .txt)?
-                </h3>
-              </div>
-            </div>
+            {(() => {
+              const exportZmmeMode =
+                isZmme020Active ||
+                (selectedCsvOption === 2 && Boolean(detectedCsvOrigin && detectedCsvOrigin.origin !== 'ZPMC001'));
+              return (
+                <>
+                  <div className="flex items-center gap-3.5 border-b border-gray-100 pb-4">
+                    <div className={`p-3 rounded-2xl shrink-0 ${exportZmmeMode ? 'bg-teal-50 text-teal-700' : 'bg-purple-50 text-purple-700'}`}>
+                      <FileSpreadsheet className={`w-7 h-7 ${exportZmmeMode ? 'text-teal-700' : 'text-purple-700'}`} />
+                    </div>
+                    <div>
+                      <span className={`text-[10px] font-black uppercase tracking-wider block ${exportZmmeMode ? 'text-teal-700' : 'text-purple-700'}`}>
+                        {exportZmmeMode ? 'ZMME020 (With SerData) Export' : 'ZPMC001 (No SerData) Export'}{' '}
+                        {selectedCsvOption === 2 ? '• Option 2 Update' : '• Option 1 Registration'}
+                      </span>
+                      <h3 className="text-base font-black text-gray-900 leading-tight">
+                        Download Export Files (CSV & SAP .txt)?
+                      </h3>
+                    </div>
+                  </div>
 
-            <p className="text-xs text-gray-600 leading-relaxed">
-              You can download the updated PEA numbers in both Excel CSV format and UTF-8 encoded text document (.txt) for direct SAP software import before committing to the database.
-            </p>
+                  <p className="text-xs text-gray-600 leading-relaxed">
+                    {exportZmmeMode
+                      ? 'Generates the updated 42-column ZMME020 CSV and headerless Windows-874 ANSI SAP upload .txt (all 39-col S rows stacked before all C rows, YYYYMMDD dates, 1-year warranty) before saving Columns A–AR to Google Sheets.'
+                      : 'You can download the updated PEA numbers in both Excel CSV format and UTF-8 encoded text document (.txt) for direct SAP ZPMC001 import before committing to the database.'}
+                  </p>
+                </>
+              );
+            })()}
 
             <div className="bg-purple-50/70 p-3 rounded-2xl border border-purple-100 text-xs text-purple-900 font-semibold flex items-center justify-between">
               <span>{selectedCsvOption === 2 ? 'Assets ready for update:' : 'Assets ready for registration:'}</span>
@@ -7167,6 +8196,137 @@ export default function AdminRegistrationSuite({
             >
               Close and Stop Uploading
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Entry Popup Modal: Choose Registration Mode (ZPMC001 vs ZMME020-SerData) */}
+      {showRegistrationModeModal && (
+        <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center z-[90] p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-3xl max-w-2xl w-full border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="px-6 py-5 border-b border-slate-100 flex items-start justify-between gap-4 bg-slate-50/70">
+              <div>
+                <span className="text-[10px] font-black uppercase tracking-widest text-purple-800 block">
+                  PEA Asset Registration Workflow
+                </span>
+                <h3 className="text-lg font-black text-slate-900 mt-0.5">
+                  Select SAP Registration Method
+                </h3>
+                <p className="text-xs text-slate-500 mt-1">
+                  Choose the SAP registration procedure for this session. Both modes write to the 12 regional Google Sheets databases and tag each asset with its registration method.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRegistrationModeModal(false)}
+                className="text-slate-400 hover:text-slate-700 p-1.5 rounded-lg hover:bg-slate-200/60 transition-colors cursor-pointer"
+                aria-label="Close registration mode selector"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Option 1: ZPMC001 (Without SerData) */}
+              <button
+                type="button"
+                onClick={() => {
+                  setRegistrationMode('ZPMC001');
+                  setShowRegistrationModeModal(false);
+                }}
+                className={`text-left rounded-2xl border-2 p-5 transition-all cursor-pointer flex flex-col justify-between gap-4 ${
+                  registrationMode === 'ZPMC001'
+                    ? 'border-purple-700 bg-purple-50/40'
+                    : 'border-slate-200 bg-white hover:border-purple-400 hover:bg-purple-50/20'
+                }`}
+              >
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-md bg-purple-900 text-white">
+                      Option 1
+                    </span>
+                    <span className="text-[10px] font-mono font-bold text-purple-800">
+                      Legacy Standard
+                    </span>
+                  </div>
+                  <div>
+                    <h4 className="text-base font-black text-slate-900">
+                      ZPMC001 (Without SerData)
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                      Uses the existing PEA legacy asset registration procedure and standard 33-column CSV template.
+                    </p>
+                  </div>
+                  <ul className="space-y-1.5 text-[11px] text-slate-700">
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-purple-700 shrink-0 mt-0.5" />
+                      <span>Standard 33-column ZPMC001 CSV template</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-purple-700 shrink-0 mt-0.5" />
+                      <span>Legacy UTF-8 SAP .txt & CSV output</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-purple-700 shrink-0 mt-0.5" />
+                      <span>Stores as <span className="font-mono font-semibold">ZPMC001 (No SerData)</span></span>
+                    </li>
+                  </ul>
+                </div>
+                <div className="w-full py-2.5 rounded-xl bg-purple-900 text-white text-xs font-bold text-center">
+                  Use ZPMC001 (No SerData)
+                </div>
+              </button>
+
+              {/* Option 2: ZMME020 (SerData) */}
+              <button
+                type="button"
+                onClick={() => {
+                  setRegistrationMode('ZMME020');
+                  setShowRegistrationModeModal(false);
+                }}
+                className={`text-left rounded-2xl border-2 p-5 transition-all cursor-pointer flex flex-col justify-between gap-4 ${
+                  registrationMode === 'ZMME020'
+                    ? 'border-teal-600 bg-teal-50/40'
+                    : 'border-slate-200 bg-white hover:border-teal-500 hover:bg-teal-50/20'
+                }`}
+              >
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2.5 py-1 rounded-md bg-teal-700 text-white">
+                      Option 2
+                    </span>
+                    <span className="text-[10px] font-mono font-bold text-teal-800">
+                      SAP SerData + Library
+                    </span>
+                  </div>
+                  <div>
+                    <h4 className="text-base font-black text-slate-900">
+                      ZMME020 (With SerData)
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                      Full SAP ZMME020 registration with Material Code, PO, Warranty dates, and enforced SAP Brand & Model Library.
+                    </p>
+                  </div>
+                  <ul className="space-y-1.5 text-[11px] text-slate-700">
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-teal-700 shrink-0 mt-0.5" />
+                      <span>Unified 42-col mixed legacy + SerData CSV template</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-teal-700 shrink-0 mt-0.5" />
+                      <span>Enforces 538-brand / 1,845-model SAP Library</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-teal-700 shrink-0 mt-0.5" />
+                      <span>Generates stacked S+C Windows-874 ANSI .txt for SAP</span>
+                    </li>
+                  </ul>
+                </div>
+                <div className="w-full py-2.5 rounded-xl bg-teal-700 text-white text-xs font-bold text-center">
+                  Use ZMME020 (With SerData)
+                </div>
+              </button>
+            </div>
           </div>
         </div>
       )}

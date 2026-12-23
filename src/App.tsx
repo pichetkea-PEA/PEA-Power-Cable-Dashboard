@@ -15,7 +15,7 @@ import {
   clearAllNotifications
 } from "./utils/firestore";
 import { collection, doc, getDocFromServer, query, orderBy, limit, onSnapshot } from 'firebase/firestore';
-import { fetchSheetsData, autoDiscoverAndSync, createSheetsTemplate, migrateAll12GoogleSheetsEquipmentIds, scanRegionalSheetsAssetCounts, syncAll12SheetsTab4FromTab1, getEffectiveGoogleToken, ensureManagersHaveEditorAccess, ensurePhaseColumnInAll12Sheets, ensurePdDiagnosticSchemaInAll12Sheets } from './utils/googleSheets';
+import { fetchSheetsData, autoDiscoverAndSync, createSheetsTemplate, migrateAll12GoogleSheetsEquipmentIds, scanRegionalSheetsAssetCounts, syncAll12SheetsTab4FromTab1, getEffectiveGoogleToken, ensureManagersHaveEditorAccess, ensurePhaseColumnInAll12Sheets, ensureZmme020ColumnsInAll12Sheets, ensurePdDiagnosticSchemaInAll12Sheets } from './utils/googleSheets';
 import AssetLoadingModal, { RegionalSheetStatus } from './components/AssetLoadingModal';
 import { clearAll12SheetsPdDiagnosticData } from './utils/googleSheets';
 import { getBangkokTimestamp } from './utils/dateUtils';
@@ -486,6 +486,9 @@ export default function App() {
 
     if (token) {
       setGoogleToken(token);
+      try {
+        sessionStorage.removeItem('pea_zmme020_cols_aj_ar_ensured_v2');
+      } catch (e) {}
     } else {
       setGoogleToken(null);
       try {
@@ -1053,6 +1056,22 @@ export default function App() {
               sessionStorage.removeItem('pea_phase_col_ai_ensured_v1');
               console.warn("Background Phase Column AI ensure notice:", err);
             });
+          }
+          if (typeof sessionStorage !== 'undefined' && !sessionStorage.getItem('pea_zmme020_cols_aj_ar_ensured_v2')) {
+            sessionStorage.setItem('pea_zmme020_cols_aj_ar_ensured_v2', 'pending');
+            ensureZmme020ColumnsInAll12Sheets(activeToken, uniqueIds)
+              .then(res => {
+                if (res && res.totalChecked > 0 && res.failedCount === 0) {
+                  sessionStorage.setItem('pea_zmme020_cols_aj_ar_ensured_v2', '1');
+                } else {
+                  sessionStorage.removeItem('pea_zmme020_cols_aj_ar_ensured_v2');
+                  console.warn("Background ZMME020 Columns AJ-AR ensure incomplete (will retry on next OAuth sync):", res);
+                }
+              })
+              .catch(err => {
+                sessionStorage.removeItem('pea_zmme020_cols_aj_ar_ensured_v2');
+                console.warn("Background ZMME020 Columns AJ-AR ensure notice:", err);
+              });
           }
         }
 

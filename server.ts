@@ -3362,6 +3362,322 @@ app.post('/api/sheets/ensure-general-phase-col-ai', async (req, res) => {
   }
 });
 
+// Ensure Columns AJ-AR (Registration Method + 8 ZMME020 SerData columns) exist on Tab 1 ("General Information")
+// across all 12 regional Google Sheets, and backfill blank Registration Method cells on existing rows to "ZPMC001 (No SerData)".
+app.post('/api/sheets/ensure-general-zmme020-cols', async (req, res) => {
+  const authCheck = await verifyAuthorizedUploader(req, false);
+  if (!authCheck.authorized) {
+    res.status(authCheck.status).json({ success: false, error: authCheck.error });
+    return;
+  }
+
+  const REG_METHOD_VALUES = ['ZPMC001 (No SerData)', 'ZMME020 (With SerData)'];
+  const ZMME020_HEADERS = [
+    'Registration Method',
+    'Material Code',
+    'Batch',
+    'PO Number',
+    'PO Item',
+    'Maintenance Area',
+    'Warranty Update Indicator',
+    'Warranty Start Date',
+    'Warranty End Date'
+  ];
+
+  try {
+    const { spreadsheetIds: bodyIds, token: clientToken } = req.body || {};
+    const idSet = new Set<string>();
+    if (Array.isArray(bodyIds)) {
+      bodyIds.forEach((raw: any) => {
+        const clean = normalizeSpreadsheetId(raw);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const centralConfig = await fetchFirestoreDocument('admin_central_db', 'config');
+    if (centralConfig?.spreadsheetsByArea && typeof centralConfig.spreadsheetsByArea === 'object') {
+      Object.values(centralConfig.spreadsheetsByArea).forEach((id: any) => {
+        const clean = normalizeSpreadsheetId(id);
+        if (clean) idSet.add(clean);
+      });
+    }
+    if (Array.isArray(centralConfig?.spreadsheetIds)) {
+      centralConfig.spreadsheetIds.forEach((id: any) => {
+        const clean = normalizeSpreadsheetId(id);
+        if (clean) idSet.add(clean);
+      });
+    }
+
+    const allAreas = ['N1', 'N2', 'N3', 'C1', 'C2', 'C3', 'S1', 'S2', 'S3', 'NE1', 'NE2', 'NE3'];
+    await Promise.all(
+      allAreas.map(async (area) => {
+        const secDoc = await fetchFirestoreDocument('sector_spreadsheets', area);
+        const clean = normalizeSpreadsheetId(secDoc?.spreadsheetId);
+        if (clean) idSet.add(clean);
+      })
+    );
+
+    const targetIds = Array.from(idSet);
+    if (targetIds.length === 0) {
+      res.status(400).json({ success: false, error: 'No regional spreadsheet IDs found to update.' });
+      return;
+    }
+
+    const results: {
+      spreadsheetId: string;
+      title: string;
+      status: 'updated' | 'already_present' | 'error';
+      backfilledRows?: number;
+      message?: string;
+    }[] = [];
+
+    for (const spId of targetIds) {
+      let spTitle = spId;
+      let sheetResult: { status: 'updated' | 'already_present' | 'error'; backfilledRows?: number; message?: string } = {
+        status: 'error',
+        message: 'Unknown error'
+      };
+
+      const writeOutcome = await executeSheetsWriteWithFallback(
+        clientToken,
+        `ensure ZMME020 columns AJ-AR on ${spId}`,
+        async (effectiveToken) => {
+          await autoHealSheetGrid(spId, effectiveToken, 52);
+
+          const metaRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}?fields=properties.title,sheets.properties`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          const metaData = await metaRes.json().catch(() => ({}));
+          if (!metaRes.ok) {
+            return { googleRes: metaRes, data: metaData };
+          }
+
+          spTitle = metaData?.properties?.title || spId;
+          const sheets = metaData?.sheets || [];
+          const genSheet = sheets.find((s: any) => {
+            const t = String(s?.properties?.title || '').toLowerCase().trim();
+            return t.includes('general') || t === 'sheet1';
+          });
+
+          if (!genSheet?.properties) {
+            sheetResult = { status: 'error', message: 'General Information tab not found' };
+            return { googleRes: metaRes, data: { skipped: true } };
+          }
+
+          const genTitle = genSheet.properties.title;
+          const genSheetId = genSheet.properties.sheetId;
+
+          const hdrRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!A1:AZ1`)}`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          const hdrData = await hdrRes.json().catch(() => ({}));
+          if (!hdrRes.ok) {
+            return { googleRes: hdrRes, data: hdrData };
+          }
+
+          const headers: string[] = hdrData?.values?.[0] || [];
+          let headersUpdated = false;
+
+          // Ensure Phase at AI1 (index 34) if blank, then ensure AJ1:AR1 (indices 35..43)
+          const needsAi = !String(headers[34] || '').trim();
+          const needsAjAr = ZMME020_HEADERS.some((h, idx) => !String(headers[35 + idx] || '').trim());
+
+          if (needsAi || needsAjAr) {
+            const mergedAiToAr = [
+              String(headers[34] || '').trim() || 'Phase',
+              ...ZMME020_HEADERS.map((h, idx) => String(headers[35 + idx] || '').trim() || h)
+            ];
+            const putHdrRes = await fetch(
+              `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!AI1:AR1`)}?valueInputOption=USER_ENTERED`,
+              {
+                method: 'PUT',
+                headers: {
+                  Authorization: `Bearer ${effectiveToken}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                  range: `'${genTitle}'!AI1:AR1`,
+                  majorDimension: 'ROWS',
+                  values: [mergedAiToAr]
+                })
+              }
+            );
+            const putHdrData = await putHdrRes.json().catch(() => ({}));
+            if (!putHdrRes.ok) {
+              return { googleRes: putHdrRes, data: putHdrData };
+            }
+            headersUpdated = true;
+          }
+
+          // Apply Row 1 header formatting copy (AI1 -> AJ1:AR1), auto-resize AJ-AR, and Data Validation dropdown on Column AJ
+          const batchRequests: any[] = [
+            {
+              setDataValidation: {
+                range: {
+                  sheetId: genSheetId,
+                  startRowIndex: 1,
+                  startColumnIndex: 35,
+                  endColumnIndex: 36
+                },
+                rule: {
+                  condition: {
+                    type: 'ONE_OF_LIST',
+                    values: REG_METHOD_VALUES.map((v) => ({ userEnteredValue: v }))
+                  },
+                  showCustomUi: true,
+                  strict: false
+                }
+              }
+            }
+          ];
+
+          if (headersUpdated) {
+            batchRequests.push(
+              {
+                copyPaste: {
+                  source: {
+                    sheetId: genSheetId,
+                    startRowIndex: 0,
+                    endRowIndex: 1,
+                    startColumnIndex: 34,
+                    endColumnIndex: 35
+                  },
+                  destination: {
+                    sheetId: genSheetId,
+                    startRowIndex: 0,
+                    endRowIndex: 1,
+                    startColumnIndex: 35,
+                    endColumnIndex: 44
+                  },
+                  pasteType: 'PASTE_FORMAT'
+                }
+              },
+              {
+                autoResizeDimensions: {
+                  dimensions: {
+                    sheetId: genSheetId,
+                    dimension: 'COLUMNS',
+                    startIndex: 35,
+                    endIndex: 44
+                  }
+                }
+              }
+            );
+          }
+
+          const valRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${effectiveToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({ requests: batchRequests })
+            }
+          );
+          const valData = await valRes.json().catch(() => ({}));
+          if (!valRes.ok) {
+            return { googleRes: valRes, data: valData };
+          }
+
+          // Backfill blank Col AJ on existing populated rows to "ZPMC001 (No SerData)"
+          let backfilledRows = 0;
+          const rowsRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!A2:AJ`)}?majorDimension=ROWS`,
+            { headers: { Authorization: `Bearer ${effectiveToken}` } }
+          );
+          if (rowsRes.ok) {
+            const rowsData = await rowsRes.json().catch(() => ({}));
+            const rows: any[][] = rowsData?.values || [];
+            if (rows.length > 0) {
+              const ajColumnValues: string[][] = [];
+              let anyBlankOnPopulatedRow = false;
+              for (const r of rows) {
+                const hasCoreData = Boolean(
+                  String(r?.[0] || '').trim() ||
+                  String(r?.[13] || '').trim() ||
+                  String(r?.[32] || '').trim()
+                );
+                const existingMethod = String(r?.[35] || '').trim();
+                if (hasCoreData && !existingMethod) {
+                  ajColumnValues.push(['ZPMC001 (No SerData)']);
+                  anyBlankOnPopulatedRow = true;
+                  backfilledRows++;
+                } else {
+                  ajColumnValues.push([existingMethod]);
+                }
+              }
+
+              if (anyBlankOnPopulatedRow) {
+                const endRow = 1 + rows.length;
+                await fetch(
+                  `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!AJ2:AJ${endRow}`)}?valueInputOption=USER_ENTERED`,
+                  {
+                    method: 'PUT',
+                    headers: {
+                      Authorization: `Bearer ${effectiveToken}`,
+                      'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                      range: `'${genTitle}'!AJ2:AJ${endRow}`,
+                      majorDimension: 'ROWS',
+                      values: ajColumnValues
+                    })
+                  }
+                );
+              }
+            }
+          }
+
+          sheetResult = headersUpdated || backfilledRows > 0
+            ? {
+                status: 'updated',
+                backfilledRows,
+                message: `Upgraded AJ–AR schema${backfilledRows > 0 ? ` & set ${backfilledRows} existing row(s) to ZPMC001 (No SerData)` : ''}`
+              }
+            : {
+                status: 'already_present',
+                backfilledRows: 0,
+                message: 'Verified AJ–AR headers & legacy ZPMC001 registration methods'
+              };
+          return { googleRes: valRes, data: valData };
+        }
+      );
+
+      if (!writeOutcome.ok) {
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          status: 'error',
+          message: writeOutcome.errorMessage || `HTTP ${writeOutcome.status}`
+        });
+      } else {
+        results.push({
+          spreadsheetId: spId,
+          title: spTitle,
+          ...sheetResult
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      totalChecked: results.length,
+      updatedCount: results.filter((r) => r.status === 'updated').length,
+      alreadyPresentCount: results.filter((r) => r.status === 'already_present').length,
+      failedCount: results.filter((r) => r.status === 'error').length,
+      totalBackfilledRows: results.reduce((sum, r) => sum + (r.backfilledRows || 0), 0),
+      results
+    });
+  } catch (err: any) {
+    console.error('[Ensure General ZMME020 Cols Exception]:', err);
+    res.status(500).json({ success: false, error: err?.message || 'Failed to ensure ZMME020 columns AJ-AR across sheets' });
+  }
+});
+
 // Ensure Tab 4 ("PD & Diagnostic Data") exists with all 45 headers (A1:AS1) and >= 52 columns across all 12 sheets
 app.post('/api/sheets/ensure-pd-diagnostic-schema', async (req, res) => {
   const authCheck = await verifyAuthorizedUploader(req, false);

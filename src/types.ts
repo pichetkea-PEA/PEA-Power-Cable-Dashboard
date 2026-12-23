@@ -18,8 +18,10 @@ export type EquipmentType =
   | 'Submarine Power Cable'
   | 'Oil Insulated Termination'
   | 'Joint'
+  | 'Subsea Repair Joint'
   | 'GND Link box'
   | 'Lightning Arrester'
+  | 'Surge Counter'
   | 'Heat Shrink Termination'
   | 'Plug in Termination'
   | 'Slip-On Termination'
@@ -55,6 +57,8 @@ export type PDResultType =
 export type HealthStatus = 'Green' | 'Yellow' | 'Orange' | 'Red';
 
 export type AssetPhase = 'A' | 'B' | 'C' | 'A1' | 'B1' | 'C1' | 'A2' | 'B2' | 'C2';
+
+export type RegistrationMethod = 'ZPMC001 (No SerData)' | 'ZMME020 (With SerData)';
 
 export interface GeneralInformation {
   number: number;
@@ -96,6 +100,16 @@ export interface GeneralInformation {
   equipmentId: string; // Col AG in Google Sheets
   qrDocument?: string; // Col AH in Google Sheets - Link to online storage cloud for engineering documents
   phase?: AssetPhase | string; // Col AI in Google Sheets - "A", "B", "C", "A1", "B1", "C1", "A2", "B2", "C2"
+  // 9 New Columns (AJ-AR) for Registration Method & ZMME020 SerData
+  registrationMethod?: RegistrationMethod | string; // Col AJ - "ZPMC001 (No SerData)" | "ZMME020 (With SerData)"
+  materialCode?: string; // Col AK - SAP Material Code (รหัสพัสดุ)
+  batch?: string; // Col AL - SAP Batch (เลขที่แบทช์, default 'N')
+  poNumber?: string; // Col AM - SAP PO Number (เลขที่ใบสั่งซื้อ)
+  poItem?: string; // Col AN - SAP PO Item (เลขที่รายการใบสั่งซื้อ)
+  maintenanceArea?: string; // Col AO - SAP Maintenance Area (พื้นที่ซ่อมบำรุง)
+  warrantyUpdateIndicator?: string; // Col AP - SAP Warranty Update Indicator ('X' or blank)
+  warrantyStartDate?: string; // Col AQ - SAP Warranty Start Date (YYYYMMDD)
+  warrantyEndDate?: string; // Col AR - SAP Warranty End Date (YYYYMMDD)
   source?: 'registration_suite' | 'asset_record' | 'batch_import' | 'manual' | 'option2_update' | 'manual_edit' | 'csv_upload' | string;
   registrationDate?: string;
   isEdited?: boolean;

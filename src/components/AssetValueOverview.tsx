@@ -55,6 +55,7 @@ const ASSET_TYPE_COLORS: Record<string, string> = {
   'Submarine Cable': '#06b6d4', // Cyan
   'Oil Insulated Termination': '#8b5cf6', // Purple
   'Joint': '#f59e0b', // Amber
+  'Subsea Repair Joint': '#0891b2', // Dark Cyan
   'Ring Main Unit': '#10b981', // Emerald
   'Unit Substation': '#ec4899', // Pink
   'Plug in Termination': '#3b82f6', // Blue
@@ -64,6 +65,7 @@ const ASSET_TYPE_COLORS: Record<string, string> = {
   'Heat Shrink Termination': '#a855f7', // Purple
   'GND Link box': '#64748b', // Slate
   'Lightning Arrester': '#f97316', // Orange
+  'Surge Counter': '#fb923c', // Light Orange
   'Surge Arrester': '#eab308', // Yellow
   'Termination': '#14b8a6', // Teal
   'Ground Box': '#94a3b8', // Gray
@@ -124,12 +126,16 @@ export function getCalculatedAssetValue(asset: CableAsset): { value: number; isE
     estimated = voltage === '115' ? 3_200_000 : 950_000;
   } else if (eqType === 'Joint') {
     estimated = voltage === '115' ? 1_850_000 : 650_000;
+  } else if (eqType === 'Subsea Repair Joint') {
+    estimated = voltage === '115' ? 3_500_000 : 1_800_000;
   } else if (eqType === 'Ring Main Unit' || eqType === 'Unit Substation') {
     estimated = 2_400_000;
   } else if (eqType === 'GND Link box' || eqType === 'Ground Box' || eqType === 'SVL') {
     estimated = 480_000;
   } else if (eqType === 'Lightning Arrester' || eqType === 'Surge Arrester') {
     estimated = 550_000;
+  } else if (eqType === 'Surge Counter') {
+    estimated = 180_000;
   }
 
   return { value: estimated, isEstimated: true };
@@ -718,6 +724,7 @@ export default function AssetValueOverview({
               <option value="Submarine Power Cable">Submarine Power Cable</option>
               <option value="Submarine Cable">Submarine Cable</option>
               <option value="Joint">Joint</option>
+              <option value="Subsea Repair Joint">Subsea Repair Joint</option>
               <option value="Oil Insulated Termination">Oil Insulated Termination</option>
               <option value="Dry Type Termination">Dry Type Termination</option>
               <option value="Plug in Termination">Plug in Termination</option>
@@ -728,6 +735,7 @@ export default function AssetValueOverview({
               <option value="Unit Substation">Unit Substation</option>
               <option value="GND Link box">GND Link box</option>
               <option value="Lightning Arrester">Lightning Arrester</option>
+              <option value="Surge Counter">Surge Counter</option>
             </select>
           </div>
 

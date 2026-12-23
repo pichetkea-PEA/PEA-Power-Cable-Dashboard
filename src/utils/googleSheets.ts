@@ -3,6 +3,7 @@ import { calculateHealth, generateEquipmentId, getEquipmentConditionPrefix, getC
 import { getCentralAdminDatabaseConfig, getAllSectorSpreadsheets } from './firestore';
 import { getBangkokTimestamp, getTimestampMinuteKey } from './dateUtils';
 import { getAuthHeadersForApi } from './userManagement';
+import { normalizeRegistrationMethod, REG_METHOD_ZPMC001, normalizeCountryToFullName } from './zmme020Utils';
 
 // Helper to resolve an effective Google access token from parameters, session/localStorage
 export function getEffectiveGoogleToken(token?: string | null): string | null {
@@ -328,6 +329,15 @@ export async function fetchFastRegionalIdentifiers(
       const equipmentId = (row[32] || row[30] || '').toString().trim(); // Column AG
       const qrDocument = (row[33] || '').toString().trim(); // Column AH
       const phase = (row[34] || '').toString().trim(); // Column AI
+      const registrationMethod = normalizeRegistrationMethod((row[35] || '').toString().trim()); // Column AJ
+      const materialCode = (row[36] || '').toString().trim(); // Column AK
+      const batch = (row[37] || '').toString().trim(); // Column AL
+      const poNumber = (row[38] || '').toString().trim(); // Column AM
+      const poItem = (row[39] || '').toString().trim(); // Column AN
+      const maintenanceArea = (row[40] || '').toString().trim(); // Column AO
+      const warrantyUpdateIndicator = (row[41] || '').toString().trim(); // Column AP
+      const warrantyStartDate = (row[42] || '').toString().trim(); // Column AQ
+      const warrantyEndDate = (row[43] || '').toString().trim(); // Column AR
 
       const parsedEq = equipmentId ? parseEquipmentIdDetails(equipmentId) : {};
 
@@ -361,7 +371,7 @@ export async function fetchFastRegionalIdentifiers(
         area: rawArea,
         equipmentType: resolvedEqType,
         manufacturer: (row[6] || '').toString().trim(),
-        country: (row[7] || '').toString().trim(),
+        country: normalizeCountryToFullName((row[7] || '').toString().trim()),
         locationType: resolvedLocType,
         substationName: (row[9] || '').toString().trim(),
         landmark: (row[10] || '').toString().trim(),
@@ -388,7 +398,16 @@ export async function fetchFastRegionalIdentifiers(
         assetValue,
         equipmentId: equipmentId || `PEA-${rawArea}-${idx + 1}`,
         qrDocument,
-        phase
+        phase,
+        registrationMethod,
+        materialCode,
+        batch,
+        poNumber,
+        poItem,
+        maintenanceArea,
+        warrantyUpdateIndicator,
+        warrantyStartDate,
+        warrantyEndDate
       } as any);
     });
     return parsed;
@@ -404,7 +423,7 @@ export async function fetchFastRegionalIdentifiers(
           // Try direct Google Sheets API when OAuth token is present
           if (token) {
             try {
-              const range = encodeURIComponent("'General Information'!A2:AI");
+              const range = encodeURIComponent("'General Information'!A2:AR");
               const res = await fetchWithRetry(
                 `https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values/${range}?majorDimension=ROWS`,
                 { headers: { Authorization: `Bearer ${token}` } },
@@ -717,16 +736,8 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
     valueInputOption: 'USER_ENTERED',
     data: [
       {
-        range: "'General Information'!A1:AI1",
-        values: [[
-          'Number', 'Timestamp', 'Name of user or admin', 'Voltage Level (kV)', 'City', 
-          'Equipment type', 'Product Manufacturer', 'Country of Origin', 'Location type', 
-          'Substation', 'Landmark Location', 'GPS', 'Year of registration', 'PEA Number (ID)', 
-          'Equipment Number ADS', 'Account Asset Number (AA)', 'Production Month', 'Installation Date', 
-          'WBS', 'Business Type', 'Cost Center', 'GISTAG', 'Class', 'Contract Number', 
-          'Feeder', 'Substation ID', 'Operate ID', 'Serial Number', 'Model', 'Work Order', 
-          'Size', 'Asset Value', 'Equipment ID', 'QR Document', 'Phase'
-        ]]
+        range: "'General Information'!A1:AR1",
+        values: [STANDARD_GENERAL_HEADERS]
       },
       {
         range: "'Engineering Information'!A1:L1",
@@ -768,21 +779,23 @@ export async function createSheetsTemplate(accessToken: string, interestArea?: s
     valueInputOption: 'USER_ENTERED',
     data: [
       {
-        range: "'General Information'!A2:AI3",
+        range: "'General Information'!A2:AR3",
         values: [
           [
             1, '2026-07-15 10:30:00', 'Somsak PEA', '115', 'Chiang Mai', 'Underground Cable', 
             'Prysmian Group', 'Germany', 'Transmission Line', 'Chiang Mai 2 Substation', 
             'Main Highway Road 107', '18.7883, 98.9853', '2018', 'PEA-N1-UG01', 'SAP-9081234', 
             'ADS-1001', '07/2018', '2018-07-15', 'WBS-N1-001', 'Utility', 'CC-N1-908', 'GIS-N1-UG01', 
-            'Class A', 'CN-2018-001', 'FDR-501', 'SUB-CM2', 'OP-N1-01', 'SN-Pry-001', 'Model A', 'WO-99881', '3x240 sq.mm', '2,500,000 THB', 'N1-115kV-2018-UND-PEA-N1-UG01', '', 'A'
+            'Class A', 'CN-2018-001', 'FDR-501', 'SUB-CM2', 'OP-N1-01', 'SN-Pry-001', 'Model A', 'WO-99881', '3x240 sq.mm', '2,500,000 THB', 'N1-115kV-2018-UND-PEA-N1-UG01', '', 'A',
+            REG_METHOD_ZPMC001, '', '', '', '', '', '', '', ''
           ],
           [
             2, '2026-07-16 11:24:00', 'Somsak PEA', '115', 'Chiang Mai', 'Termination', 
             'ABB Hitachi', 'Sweden', 'Substation', 'Chiang Mai 2 Substation', 'Substation Bay 04', 
             '18.7905, 98.9950', '2018', 'PEA-N1-TR01', 'SAP-9081235', 'ADS-1002', '07/2018', '2018-07-16', 
             'WBS-N1-002', 'Utility', 'CC-N1-908', 'GIS-N1-TR01', 'Class A', 'CN-2018-002', 'FDR-501', 'SUB-CM2', 
-            'OP-N1-02', 'SN-ABB-001', 'Model B', 'WO-99882', '115kV Plug-in', '1,800,000 THB', 'N1-115kV-2018-TER-PEA-N1-TR01', '', 'B'
+            'OP-N1-02', 'SN-ABB-001', 'Model B', 'WO-99882', '115kV Plug-in', '1,800,000 THB', 'N1-115kV-2018-TER-PEA-N1-TR01', '', 'B',
+            REG_METHOD_ZPMC001, '', '', '', '', '', '', '', ''
           ]
         ]
       },
@@ -1279,7 +1292,9 @@ export const STANDARD_GENERAL_HEADERS = [
   'Equipment Number ADS', 'Account Asset Number (AA)', 'Production Month', 'Installation Date',
   'WBS', 'Business Type', 'Cost Center', 'GISTAG', 'Class', 'Contract Number',
   'Feeder', 'Substation ID', 'Operate ID', 'Serial Number', 'Model', 'Work Order',
-  'Size', 'Asset Value', 'Equipment ID', 'QR Document', 'Phase'
+  'Size', 'Asset Value', 'Equipment ID', 'QR Document', 'Phase',
+  'Registration Method', 'Material Code', 'Batch', 'PO Number', 'PO Item',
+  'Maintenance Area', 'Warranty Update Indicator', 'Warranty Start Date', 'Warranty End Date'
 ];
 
 export const STANDARD_ENGINEERING_HEADERS = [
@@ -1584,7 +1599,7 @@ export function alignRowWithHeaders(
     if (norm === 'city' || norm === 'province' || (isGeneralSheet && idx === 4)) return data.city ?? defaultValues[idx] ?? '';
     if (norm === 'equipmenttype' || (isGeneralSheet && idx === 5)) return data.equipmentType ?? defaultValues[idx] ?? '';
     if (norm === 'productmanufacturer' || norm === 'manufacturer' || norm === 'brand' || (isGeneralSheet && idx === 6)) return data.manufacturer ?? defaultValues[idx] ?? '';
-    if (norm === 'countryoforigin' || norm === 'country' || (isGeneralSheet && idx === 7)) return data.country ?? defaultValues[idx] ?? '';
+    if (norm === 'countryoforigin' || norm === 'country' || (isGeneralSheet && idx === 7)) return normalizeCountryToFullName(data.country ?? defaultValues[idx] ?? '');
     if (norm === 'locationtype' || (isGeneralSheet && idx === 8)) return data.locationType ?? defaultValues[idx] ?? '';
     if (norm === 'substation' || norm === 'substationname' || (isGeneralSheet && idx === 9)) return data.substationName ?? data.substation ?? defaultValues[idx] ?? '';
     if (norm === 'landmarklocation' || norm === 'landmark' || (isGeneralSheet && idx === 10)) return data.landmark ?? defaultValues[idx] ?? '';
@@ -1624,6 +1639,17 @@ export function alignRowWithHeaders(
     if (norm === 'equipmentid' || (isGeneralSheet && idx === 32) || ((isEngSheet || isVisSheet) && idx === 3)) return data.equipmentId ?? defaultValues[idx] ?? '';
     if (norm === 'qrdocument' || norm === 'qrdocumenturl' || norm === 'qrdocumentlink' || (isGeneralSheet && idx === 33)) return data.qrDocument ?? defaultValues[idx] ?? '';
     if (norm === 'phase' || (isGeneralSheet && idx === 34)) return data.phase ?? defaultValues[idx] ?? '';
+    if (norm === 'registrationmethod' || norm === 'regmethod' || norm === 'registrationmode' || (isGeneralSheet && idx === 35)) {
+      return normalizeRegistrationMethod(data.registrationMethod ?? defaultValues[idx] ?? REG_METHOD_ZPMC001);
+    }
+    if (norm === 'materialcode' || (isGeneralSheet && idx === 36)) return data.materialCode ?? defaultValues[idx] ?? '';
+    if (norm === 'batch' || (isGeneralSheet && idx === 37)) return data.batch ?? defaultValues[idx] ?? '';
+    if (norm === 'ponumber' || (isGeneralSheet && idx === 38)) return data.poNumber ?? defaultValues[idx] ?? '';
+    if (norm === 'poitem' || (isGeneralSheet && idx === 39)) return data.poItem ?? defaultValues[idx] ?? '';
+    if (norm === 'maintenancearea' || (isGeneralSheet && idx === 40)) return data.maintenanceArea ?? defaultValues[idx] ?? '';
+    if (norm === 'warrantyupdateindicator' || norm === 'warrantyindicator' || (isGeneralSheet && idx === 41)) return data.warrantyUpdateIndicator ?? defaultValues[idx] ?? '';
+    if (norm === 'warrantystartdate' || norm === 'warrantystart' || (isGeneralSheet && idx === 42)) return data.warrantyStartDate ?? defaultValues[idx] ?? '';
+    if (norm === 'warrantyenddate' || norm === 'warrantyend' || (isGeneralSheet && idx === 43)) return data.warrantyEndDate ?? defaultValues[idx] ?? '';
 
     // 4. Tab 2: Standard Engineering Information
     if (norm === 'loadcurrentamps' || norm === 'loadcurrent' || (isEngSheet && idx === 4)) return data.loadCurrent ?? defaultValues[idx] ?? '';
@@ -1943,7 +1969,7 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
     const voltageLevel = getVal('voltagelevelkv') || getVal('voltagelevel') || getVal('voltage') || cleanStr(row[3]);
     const equipmentType = (getVal('equipmenttype') || cleanStr(row[5])) as EquipmentType;
     const manufacturer = getVal('productmanufacturer') || getVal('manufacturer') || getVal('brand') || cleanStr(row[6]);
-    const country = getVal('countryoforigin') || getVal('country') || cleanStr(row[7]);
+    const country = normalizeCountryToFullName(getVal('countryoforigin') || getVal('country') || cleanStr(row[7]));
     const locationType = (getVal('locationtype') || cleanStr(row[8])) as LocationType;
     const substationName = getVal('substation') || getVal('substationname') || cleanStr(row[9]);
     const landmark = getVal('landmarklocation') || getVal('landmark') || cleanStr(row[10]);
@@ -1970,6 +1996,17 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
     let equipmentId = getVal('equipmentid') || cleanStr(row[32]);
     const qrDocument = getVal('qrdocument') || getVal('qrdocumenturl') || getVal('qrdocumentlink') || cleanStr(row[33]);
     const phase = getVal('phase') || cleanStr(row[34]);
+    const registrationMethod = normalizeRegistrationMethod(
+      getVal('registrationmethod') || getVal('regmethod') || getVal('registrationmode') || cleanStr(row[35])
+    );
+    const materialCode = getVal('materialcode') || cleanStr(row[36]);
+    const batch = getVal('batch') || cleanStr(row[37]);
+    const poNumber = getVal('ponumber') || cleanStr(row[38]);
+    const poItem = getVal('poitem') || cleanStr(row[39]);
+    const maintenanceArea = getVal('maintenancearea') || cleanStr(row[40]);
+    const warrantyUpdateIndicator = getVal('warrantyupdateindicator') || getVal('warrantyindicator') || cleanStr(row[41]);
+    const warrantyStartDate = getVal('warrantystartdate') || getVal('warrantystart') || cleanStr(row[42]);
+    const warrantyEndDate = getVal('warrantyenddate') || getVal('warrantyend') || cleanStr(row[43]);
 
     // Fallbacks if equipmentid didn't match directly
     if (!equipmentId) {
@@ -2027,7 +2064,10 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       'assetnumber', 'accountassetnumberaa', 'adsnumber', 'aanumber', 'productionmonth',
       'installationdate', 'wbs', 'wbscode', 'businesstype', 'costcenter', 'gistag', 'class',
       'contractnumber', 'feeder', 'substationid', 'operateid', 'serialnumber', 'model',
-      'workorder', 'size', 'assetvalue', 'value', 'equipmentid', 'qrdocument', 'qrdocumenturl', 'qrdocumentlink', 'phase'
+      'workorder', 'size', 'assetvalue', 'value', 'equipmentid', 'qrdocument', 'qrdocumenturl', 'qrdocumentlink', 'phase',
+      'registrationmethod', 'regmethod', 'registrationmode', 'materialcode', 'batch', 'ponumber', 'poitem',
+      'maintenancearea', 'warrantyupdateindicator', 'warrantyindicator', 'warrantystartdate', 'warrantystart',
+      'warrantyenddate', 'warrantyend'
     ];
 
     const customFields: Record<string, string> = {};
@@ -2075,6 +2115,15 @@ export async function fetchSheetsData(accessToken: string | null, spreadsheetId:
       equipmentId,
       qrDocument,
       phase,
+      registrationMethod,
+      materialCode,
+      batch,
+      poNumber,
+      poItem,
+      maintenanceArea,
+      warrantyUpdateIndicator,
+      warrantyStartDate,
+      warrantyEndDate,
       customFields
     };
   });
@@ -2855,7 +2904,11 @@ export async function appendGeneralRow(
         }
       } catch (e) {}
     }
-    if (headers.length === 0) headers = STANDARD_GENERAL_HEADERS;
+    if (headers.length === 0) {
+      headers = STANDARD_GENERAL_HEADERS;
+    } else if (headers.length >= 33 && headers.length < STANDARD_GENERAL_HEADERS.length && normalizeHeader(headers[32]) === 'equipmentid') {
+      headers = [...headers, ...STANDARD_GENERAL_HEADERS.slice(headers.length)];
+    }
     rowValues = alignRowWithHeaders(headers, rowOrData, [], 'general');
   }
 
@@ -3686,8 +3739,7 @@ export async function updateSheetRow(
     } else if (inferredSheetType === 'pd' && headers.length < PD_DIAGNOSTIC_HEADERS.length) {
       headers = PD_DIAGNOSTIC_HEADERS;
     } else if (inferredSheetType === 'general' && headers.length >= 33 && headers.length < STANDARD_GENERAL_HEADERS.length && normalizeHeader(headers[32]) === 'equipmentid') {
-      if (headers.length === 33) headers.push('QR Document', 'Phase');
-      else if (headers.length === 34 && !headers.some(h => normalizeHeader(h) === 'phase')) headers.push('Phase');
+      headers = [...headers, ...STANDARD_GENERAL_HEADERS.slice(headers.length)];
     }
 
     rowValues = alignRowWithHeaders(headers, rowValuesOrData, preloadedExistingRow || [], inferredSheetType);
@@ -4857,6 +4909,282 @@ export async function ensurePhaseColumnInAll12Sheets(
     updatedCount: results.filter(r => r.status === 'updated').length,
     alreadyPresentCount: results.filter(r => r.status === 'already_present').length,
     failedCount: results.filter(r => r.status === 'error').length,
+    results
+  };
+}
+
+export interface Zmme020ColumnEnsureResult {
+  spreadsheetId: string;
+  title: string;
+  status: 'updated' | 'already_present' | 'error';
+  backfilledRows?: number;
+  message?: string;
+}
+
+/**
+ * Ensures Columns AJ-AR (Registration Method + 8 ZMME020 SerData columns) exist on Tab 1 ("General Information")
+ * across all 12 regional Google Sheets, and sets any existing legacy rows with blank Col AJ to "ZPMC001 (No SerData)".
+ */
+export async function ensureZmme020ColumnsInAll12Sheets(
+  accessToken?: string | null,
+  knownSpreadsheetIds: string[] = []
+): Promise<{
+  totalChecked: number;
+  updatedCount: number;
+  alreadyPresentCount: number;
+  failedCount: number;
+  totalBackfilledRows: number;
+  results: Zmme020ColumnEnsureResult[];
+}> {
+  const REG_METHOD_VALUES = ['ZPMC001 (No SerData)', 'ZMME020 (With SerData)'];
+  const ZMME020_HEADERS = STANDARD_GENERAL_HEADERS.slice(35); // AJ..AR
+  const token = getEffectiveGoogleToken(accessToken);
+  const candidateIds = new Set<string>(
+    knownSpreadsheetIds.map(id => (id || '').trim()).filter(Boolean)
+  );
+
+  if (token) {
+    try {
+      const masterMap = await getMasterSpreadsheetsMap(token);
+      Object.values(masterMap.spreadsheets || {}).forEach(id => {
+        if (id && id.trim()) candidateIds.add(id.trim());
+      });
+    } catch (e) {
+      console.warn('Could not read master spreadsheets map during ZMME020 AJ-AR ensure:', e);
+    }
+  }
+
+  try {
+    const authHeaders = await getAuthHeadersForApi().catch(() => ({} as Record<string, string>));
+    const res = await fetch('/api/sheets/ensure-general-zmme020-cols', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders
+      },
+      body: JSON.stringify({
+        spreadsheetIds: Array.from(candidateIds),
+        token: token || undefined,
+        userEmail: authHeaders['x-pea-user-email'] || undefined
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) {
+      const serverTotal = data.totalChecked ?? 0;
+      const serverFailed = data.failedCount ?? 0;
+      // Only accept server result directly if at least one sheet succeeded or we don't have a client OAuth token to retry
+      if (serverTotal > 0 && (serverFailed < serverTotal || !token)) {
+        return {
+          totalChecked: serverTotal,
+          updatedCount: data.updatedCount ?? 0,
+          alreadyPresentCount: data.alreadyPresentCount ?? 0,
+          failedCount: serverFailed,
+          totalBackfilledRows: data.totalBackfilledRows ?? 0,
+          results: Array.isArray(data.results) ? data.results : []
+        };
+      }
+      if (!token) {
+        return {
+          totalChecked: serverTotal,
+          updatedCount: 0,
+          alreadyPresentCount: 0,
+          failedCount: serverFailed,
+          totalBackfilledRows: 0,
+          results: Array.isArray(data.results) ? data.results : []
+        };
+      }
+    }
+  } catch (proxyErr) {
+    console.warn('Server ZMME020 AJ-AR ensure fallback to direct Sheets API:', proxyErr);
+  }
+
+  if (!token) {
+    return {
+      totalChecked: candidateIds.size,
+      updatedCount: 0,
+      alreadyPresentCount: 0,
+      failedCount: candidateIds.size,
+      totalBackfilledRows: 0,
+      results: Array.from(candidateIds).map(id => ({
+        spreadsheetId: id,
+        title: id,
+        status: 'error' as const,
+        message: 'No active Google OAuth token. Please sign in / reconnect Google Sheets first.'
+      }))
+    };
+  }
+
+  const results: Zmme020ColumnEnsureResult[] = [];
+  for (const spId of Array.from(candidateIds)) {
+    let spTitle = spId;
+    try {
+      const metaRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}?fields=properties.title,sheets.properties`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!metaRes.ok) {
+        results.push({ spreadsheetId: spId, title: spTitle, status: 'error', message: `HTTP ${metaRes.status} (Google OAuth token expired or lacking Editor access)` });
+        continue;
+      }
+      const meta = await metaRes.json();
+      spTitle = meta?.properties?.title || spId;
+      const genSheet = (meta?.sheets || []).find((s: any) => {
+        const t = (s?.properties?.title || '').toLowerCase().trim();
+        return t.includes('general') || t === 'sheet1';
+      });
+      if (!genSheet?.properties) {
+        results.push({ spreadsheetId: spId, title: spTitle, status: 'error', message: 'General Information tab not found' });
+        continue;
+      }
+      const genTitle = genSheet.properties.title;
+      const genSheetId = genSheet.properties.sheetId;
+      const currentCols = genSheet.properties.gridProperties?.columnCount || 26;
+      if (currentCols < 52) {
+        await fetchWithBackoff(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              requests: [{
+                updateSheetProperties: {
+                  properties: { sheetId: genSheetId, gridProperties: { columnCount: 52 } },
+                  fields: 'gridProperties.columnCount'
+                }
+              }]
+            })
+          }
+        ).catch(() => {});
+      }
+
+      const hdrRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!A1:AZ1`)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!hdrRes.ok) {
+        results.push({ spreadsheetId: spId, title: spTitle, status: 'error', message: `Could not read headers (HTTP ${hdrRes.status})` });
+        continue;
+      }
+      const hdrData = await hdrRes.json();
+      const headers: string[] = hdrData?.values?.[0] || [];
+      const needsAi = !String(headers[34] || '').trim();
+      const needsAjAr = ZMME020_HEADERS.some((_h, idx) => !String(headers[35 + idx] || '').trim());
+
+      let updated = false;
+      if (needsAi || needsAjAr) {
+        const merged = [
+          String(headers[34] || '').trim() || 'Phase',
+          ...ZMME020_HEADERS.map((h, idx) => String(headers[35 + idx] || '').trim() || h)
+        ];
+        const putRes = await fetchWithBackoff(
+          `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!AI1:AR1`)}?valueInputOption=USER_ENTERED`,
+          {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ range: `'${genTitle}'!AI1:AR1`, majorDimension: 'ROWS', values: [merged] })
+          }
+        );
+        if (!putRes.ok) {
+          const errTxt = await putRes.text().catch(() => '');
+          results.push({ spreadsheetId: spId, title: spTitle, status: 'error', message: `Header write failed (HTTP ${putRes.status}): ${errTxt.slice(0, 120)}` });
+          continue;
+        }
+        updated = true;
+      }
+
+      const batchReqs: any[] = [
+        {
+          setDataValidation: {
+            range: { sheetId: genSheetId, startRowIndex: 1, startColumnIndex: 35, endColumnIndex: 36 },
+            rule: {
+              condition: { type: 'ONE_OF_LIST', values: REG_METHOD_VALUES.map(v => ({ userEnteredValue: v })) },
+              showCustomUi: true,
+              strict: false
+            }
+          }
+        }
+      ];
+      if (updated) {
+        batchReqs.push(
+          {
+            copyPaste: {
+              source: { sheetId: genSheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 34, endColumnIndex: 35 },
+              destination: { sheetId: genSheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 35, endColumnIndex: 44 },
+              pasteType: 'PASTE_FORMAT'
+            }
+          },
+          {
+            autoResizeDimensions: {
+              dimensions: { sheetId: genSheetId, dimension: 'COLUMNS', startIndex: 35, endIndex: 44 }
+            }
+          }
+        );
+      }
+
+      await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}:batchUpdate`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requests: batchReqs })
+        }
+      ).catch(() => {});
+
+      // Backfill blank Col AJ on populated rows
+      let backfilledRows = 0;
+      const rowsRes = await fetchWithBackoff(
+        `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!A2:AJ`)}?majorDimension=ROWS`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (rowsRes.ok) {
+        const rowsData = await rowsRes.json().catch(() => ({}));
+        const rows: any[][] = rowsData?.values || [];
+        if (rows.length > 0) {
+          const ajVals: string[][] = [];
+          let anyBlank = false;
+          for (const r of rows) {
+            const hasCore = Boolean(String(r?.[0] || '').trim() || String(r?.[13] || '').trim() || String(r?.[32] || '').trim());
+            const existing = String(r?.[35] || '').trim();
+            if (hasCore && !existing) {
+              ajVals.push([REG_METHOD_ZPMC001]);
+              anyBlank = true;
+              backfilledRows++;
+            } else {
+              ajVals.push([existing]);
+            }
+          }
+          if (anyBlank) {
+            const endRow = 1 + rows.length;
+            await fetchWithBackoff(
+              `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spId)}/values/${encodeURIComponent(`'${genTitle}'!AJ2:AJ${endRow}`)}?valueInputOption=USER_ENTERED`,
+              {
+                method: 'PUT',
+                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ range: `'${genTitle}'!AJ2:AJ${endRow}`, majorDimension: 'ROWS', values: ajVals })
+              }
+            ).catch(() => {});
+          }
+        }
+      }
+
+      results.push({
+        spreadsheetId: spId,
+        title: spTitle,
+        status: updated || backfilledRows > 0 ? 'updated' : 'already_present',
+        backfilledRows
+      });
+    } catch (err: any) {
+      results.push({ spreadsheetId: spId, title: spTitle, status: 'error', message: err?.message || 'Error' });
+    }
+  }
+
+  return {
+    totalChecked: results.length,
+    updatedCount: results.filter(r => r.status === 'updated').length,
+    alreadyPresentCount: results.filter(r => r.status === 'already_present').length,
+    failedCount: results.filter(r => r.status === 'error').length,
+    totalBackfilledRows: results.reduce((sum, r) => sum + (r.backfilledRows || 0), 0),
     results
   };
 }

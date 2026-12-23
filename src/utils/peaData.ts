@@ -305,6 +305,20 @@ export function normalizeEquipmentType(
     return 'Distribution Circuit';
   }
 
+  // Check 1.5: Explicit Subsea Repair Joint & Surge Counter detection before Termination/Submarine/LA checks
+  if (
+    ((clean.includes('subsea') || clean.includes('submarine') || clean.includes('repair')) && clean.includes('joint')) ||
+    clean === 'subsea repair joint'
+  ) {
+    return 'Subsea Repair Joint';
+  }
+  if (
+    clean.includes('surge counter') ||
+    (clean.includes('surge') && clean.includes('counter'))
+  ) {
+    return 'Surge Counter';
+  }
+
   // Check 2: Intelligent Termination Detection
   const isTerm =
     clean.includes('terminat') ||
@@ -426,6 +440,12 @@ export function normalizeEquipmentType(
   }
 
   // Check 3: Other equipment types
+  if (((clean.includes('subsea') || clean.includes('submarine') || clean.includes('repair')) && clean.includes('joint'))) {
+    return 'Subsea Repair Joint';
+  }
+  if (clean.includes('surge counter') || (clean.includes('surge') && clean.includes('counter'))) {
+    return 'Surge Counter';
+  }
   if (clean.includes('submarine') || clean.includes('subsea') || clean.includes('sb cable') || clean.includes('sb power cable')) {
     return 'Submarine Power Cable';
   }
@@ -654,8 +674,10 @@ export const ALL_EQUIPMENT_TYPES: EquipmentType[] = [
   'Submarine Power Cable',
   'Oil Insulated Termination',
   'Joint',
+  'Subsea Repair Joint',
   'GND Link box',
   'Lightning Arrester',
+  'Surge Counter',
   'Heat Shrink Termination',
   'Plug in Termination',
   'Slip-On Termination',
@@ -766,11 +788,17 @@ export const MANUFACTURERS_BY_EQUIPMENT_TYPE: Record<string, string[]> = {
   'Joint': [
     'Tyco Raychem', 'ELASTIMOLD', 'Arkasil', 'G&W', 'Furukawa', 'Nexans', 'CYG', 'NKT', 'Others', 'Unknown'
   ],
+  'Subsea Repair Joint': [
+    'Nexans', 'NKT', 'Alcatel', 'Exsym', 'Sumitomo Electric', 'Furukawa Electric', 'Prysmian Group', 'LS Cable', 'ZTT Group', 'Tyco Raychem', 'Arkasil', 'Others', 'Unknown'
+  ],
   'GND Link box': [
     'Emeleg', 'U-Electric', 'Ormazabal', 'Others', 'Unknown'
   ],
   'Lightning Arrester': [
     'Siemens', 'Gunkul', 'TRIDELTA', 'Tyco Raychem', 'ABB', 'ELPRO', 'Others', 'Unknown'
+  ],
+  'Surge Counter': [
+    'Siemens', 'ABB', 'TRIDELTA', 'Gunkul', 'Tyco Raychem', 'ELPRO', 'Schneider Electric', 'Others', 'Unknown'
   ],
   'Heat Shrink Termination': [
     'Tyco Raychem', 'NKT', 'Nexans', 'Ikebana', 'ABB', 'Others', 'Unknown'
@@ -1348,6 +1376,12 @@ export function parseEquipmentIdDetails(equipmentId: string): ParsedEquipmentIdD
     if (/TM/i.test(clean) || /Termination/i.test(clean)) {
       result.equipmentType = 'Cold Shrink Termination';
       result.equipmentTypeCode = 'TM';
+    } else if (/Subsea.*Joint|Repair.*Joint/i.test(clean)) {
+      result.equipmentType = 'Subsea Repair Joint';
+      result.equipmentTypeCode = 'JO';
+    } else if (/Surge.*Counter/i.test(clean)) {
+      result.equipmentType = 'Surge Counter';
+      result.equipmentTypeCode = 'LA';
     } else if (/SB/i.test(clean) || /Submarine/i.test(clean)) {
       result.equipmentType = 'Submarine Power Cable';
       result.equipmentTypeCode = 'SB';
@@ -1420,6 +1454,8 @@ export function getLocationTypeAbbreviation(locType: string): string {
 
 export function getEquipmentTypeAbbreviation2(eqType: string): string {
   const norm = (eqType || '').toLowerCase().trim();
+  if (((norm.includes('subsea') || norm.includes('submarine') || norm.includes('repair')) && norm.includes('joint')) || norm === 'jo') return 'JO';
+  if (norm.includes('surge counter') || (norm.includes('surge') && norm.includes('counter'))) return 'LA';
   if (norm.includes('submarine') || norm === 'sb') return 'SB';
   if (norm.includes('underground cable') || norm === 'ug') return 'UG';
   if (norm.includes('oil insulated termination') || norm.includes('dry type termination') || norm.includes('heat shrink termination') || norm.includes('plug in termination') || norm.includes('slip-on termination') || norm.includes('slip on termination') || norm.includes('cold shrink termination') || norm.includes('termination') || norm === 'tm') return 'TM';
@@ -1479,8 +1515,10 @@ export const EQUIPMENT_TYPE_ABBREVIATIONS: Record<string, string> = {
   'Slip-On Termination': 'TM',
   'Cold Shrink Termination': 'TM',
   'Joint': 'JO',
+  'Subsea Repair Joint': 'JO',
   'GND Link box': 'GB',
   'Lightning Arrester': 'LA',
+  'Surge Counter': 'LA',
   'Air Break Switch': 'AB',
   'Ring Main Unit': 'RU',
   'Unit Substation': 'RU',
@@ -1500,8 +1538,10 @@ export const EQUIPMENT_TYPE_CLASSES: Record<string, string> = {
   'Slip-On Termination': 'Z_TM_TL',
   'Cold Shrink Termination': 'Z_TM_TL',
   'Joint': 'Z_JO_TL',
+  'Subsea Repair Joint': 'Z_JO_TL',
   'GND Link box': 'Z_GB_TL',
   'Lightning Arrester': 'Z_LA_TL',
+  'Surge Counter': 'Z_LA_TL',
   'Air Break Switch': 'Z_AB_TL',
   'Ring Main Unit': 'Z_RU_DL',
   'Unit Substation': 'Z_RU_DL',
@@ -1514,6 +1554,12 @@ export function getDefaultClassForEquipmentType(type: string): string {
   const norm = (type || '').toLowerCase().trim();
   if (norm.includes('ring main unit') || norm.includes('unit substation') || norm === 'ru' || norm === 'rmu' || norm === 'uss') {
     return 'Z_RU_DL';
+  }
+  if ((norm.includes('subsea') || norm.includes('submarine') || norm.includes('repair')) && norm.includes('joint')) {
+    return 'Z_JO_TL';
+  }
+  if (norm.includes('surge counter') || (norm.includes('surge') && norm.includes('counter'))) {
+    return 'Z_LA_TL';
   }
   if (norm.includes('submarine') || norm === 'sb') return 'Z_SB_TL';
   if (norm.includes('underground') || norm === 'ug') return 'Z_UG_TL';
@@ -1623,6 +1669,130 @@ export function parseSubmarinePeaNumber(peaNumber: string) {
 
 export function getEquipmentTypeAbbreviation(type: string): string {
   return getEquipmentTypeAbbreviation2(type);
+}
+
+export interface PeaProtocolSpec {
+  prefix: string;
+  yy: string;
+  voltageDigit: string;
+  sizeOrTypeDigit: string;
+  patternPrefix: string;
+}
+
+/**
+ * Canonical PEA Number Prefix/Digit builder: {PREFIX}{YY}-{D1}{D2}
+ * - Subsea Repair Joint: Prefix = "JO", D1 = Voltage digit, D2 = Submarine Cable Size (1=70, 2=90/95, 3=120, 4=185, 5=240, 6=300, 7=500, 8=800, 9=Other)
+ * - Surge Counter: Prefix = "LA", D1 = Voltage digit, D2 = "6"
+ */
+export function getPeaProtocolSpec(params: {
+  equipmentType: string;
+  voltage?: string;
+  locationType?: string;
+  size?: string;
+  yearOrDate?: string | number;
+}): PeaProtocolSpec {
+  const eqLower = (params.equipmentType || '').toLowerCase().trim();
+  const s = (params.size || '').toLowerCase();
+  const loc = (params.locationType || '').toLowerCase();
+
+  let yearNum = new Date().getFullYear();
+  if (typeof params.yearOrDate === 'number' && params.yearOrDate > 0) {
+    yearNum = params.yearOrDate;
+  } else if (params.yearOrDate) {
+    const str = String(params.yearOrDate).trim();
+    const match = str.match(/\b(19\d\d|20\d\d|25\d\d)\b/);
+    if (match) {
+      yearNum = parseInt(match[1], 10);
+    } else {
+      const parsedDate = new Date(str);
+      if (!isNaN(parsedDate.getTime())) {
+        yearNum = parsedDate.getFullYear();
+      }
+    }
+  }
+  const buddhistYr = yearNum > 2500 ? yearNum : yearNum + 543;
+  const yy = String(buddhistYr).slice(-2);
+
+  const isSubseaRepairJoint =
+    ((eqLower.includes('subsea') || eqLower.includes('submarine') || eqLower.includes('repair')) && eqLower.includes('joint'));
+  const isSurgeCounter =
+    eqLower.includes('surge counter') || (eqLower.includes('surge') && eqLower.includes('counter'));
+
+  let prefix = 'UG';
+  if (isSubseaRepairJoint) {
+    prefix = 'JO';
+  } else if (isSurgeCounter) {
+    prefix = 'LA';
+  } else if (eqLower.includes('termination')) {
+    prefix = 'TM';
+  } else if (eqLower.includes('lightning') || eqLower.includes('arrester')) {
+    prefix = 'LA';
+  } else if (eqLower.includes('submarine')) {
+    prefix = 'SB';
+  } else if (eqLower.includes('underground') || eqLower.includes('cable')) {
+    prefix = 'UG';
+  } else if (eqLower.includes('ring main') || eqLower.includes('unit substation') || eqLower.includes('rmu')) {
+    prefix = 'RU';
+  } else if (eqLower.includes('joint')) {
+    prefix = 'JO';
+  } else if (eqLower.includes('air break') || eqLower.includes('switch')) {
+    prefix = 'AB';
+  } else if (eqLower.includes('link box') || eqLower.includes('gnd')) {
+    prefix = 'GB';
+  } else if (eqLower.includes('ats')) {
+    prefix = 'AM';
+  } else if (eqLower.includes('distribution circuit')) {
+    prefix = 'DC';
+  }
+
+  let d1 = '5';
+  const vStr = String(params.voltage || '').trim();
+  if (vStr.includes('230')) d1 = '6';
+  else if (vStr.includes('115')) d1 = '5';
+  else if (vStr.includes('69')) d1 = '4';
+  else if (vStr.includes('33')) d1 = '3';
+  else if (vStr.includes('22')) d1 = '2';
+
+  const getUgSizeDigit = (szLower: string) => {
+    if (szLower.includes('95')) return '1';
+    if (szLower.includes('240')) return '2';
+    if (szLower.includes('400')) return '3';
+    if (szLower.includes('500')) return '4';
+    if (szLower.includes('800')) return '5';
+    if (szLower.includes('35')) return '6';
+    if (szLower.includes('50')) return '7';
+    if (szLower.includes('300')) return '8';
+    return '0';
+  };
+
+  let d2 = '0';
+  if (isSubseaRepairJoint || prefix === 'SB') {
+    d2 = getSubmarineSizeDigit(params.size || '');
+  } else if (isSurgeCounter) {
+    d2 = '6';
+  } else if (prefix === 'TM') {
+    d2 = loc.includes('substation') ? getUgSizeDigit(s) : '0';
+  } else if (['LA', 'RU', 'AB', 'GB', 'AM', 'DC'].includes(prefix)) {
+    d2 = '0';
+  } else if (prefix === 'UG') {
+    d2 = getUgSizeDigit(s);
+  } else if (prefix === 'JO') {
+    if (loc.includes('substation')) {
+      d2 = getUgSizeDigit(s);
+    } else {
+      if (s.includes('separate')) d2 = '4';
+      else if (s.includes('straight')) d2 = '5';
+      else d2 = '0';
+    }
+  }
+
+  return {
+    prefix,
+    yy,
+    voltageDigit: d1,
+    sizeOrTypeDigit: d2,
+    patternPrefix: `${prefix}${yy}-${d1}${d2}`
+  };
 }
 
 // Helper to get condition prefix string: {AREA}-{VOLTAGE}{LOC_TYPE}{EQ_TYPE}-{YEAR}-{CITY_ABBR}

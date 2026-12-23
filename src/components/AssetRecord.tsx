@@ -10,7 +10,8 @@ import {
   LocationType, 
   PDResultType, 
   TanDeltaResult,
-  PDDiagnosticInformation
+  PDDiagnosticInformation,
+  RegistrationMethod
 } from '../types';
 import { 
   PEA_AREAS, 
@@ -96,6 +97,16 @@ import DiagnosticTrendsAndPrpdGrowth from './diagnostics/DiagnosticTrendsAndPrpd
 import { buildDiagnosticTimeline, analyzePrpdGrowth } from '../utils/prpdGrowthAnalysis';
 import DiagnosticEditModal from './DiagnosticEditModal';
 import AssetSearchExport from './AssetSearchExport';
+import { SapBrandModelPicker } from './SapBrandModelPicker';
+import { validateSapBrandAndModel } from '../utils/sapBrandModelLibrary';
+import {
+  REG_METHOD_ZPMC001,
+  REG_METHOD_ZMME020,
+  normalizeRegistrationMethod,
+  isZmme020Method,
+  resolveZmme020WarrantyDates,
+  normalizeCountryToFullName
+} from '../utils/zmme020Utils';
 
 interface AssetRecordProps {
   user: PEAUser;
@@ -584,6 +595,15 @@ export default function AssetRecord({
         if ((selectedAsset.workOrder || '') !== (prevRevision.workOrder || '')) fields.add('workOrder');
         if ((selectedAsset.qrDocument || '') !== (prevRevision.qrDocument || '')) fields.add('qrDocument');
         if ((selectedAsset.phase || '') !== (prevRevision.phase || '')) fields.add('phase');
+        if (normalizeRegistrationMethod(selectedAsset.registrationMethod) !== normalizeRegistrationMethod(prevRevision.registrationMethod)) fields.add('registrationMethod');
+        if ((selectedAsset.materialCode || '') !== (prevRevision.materialCode || '')) fields.add('materialCode');
+        if ((selectedAsset.batch || '') !== (prevRevision.batch || '')) fields.add('batch');
+        if ((selectedAsset.poNumber || '') !== (prevRevision.poNumber || '')) fields.add('poNumber');
+        if ((selectedAsset.poItem || '') !== (prevRevision.poItem || '')) fields.add('poItem');
+        if ((selectedAsset.maintenanceArea || '') !== (prevRevision.maintenanceArea || '')) fields.add('maintenanceArea');
+        if ((selectedAsset.warrantyUpdateIndicator || '') !== (prevRevision.warrantyUpdateIndicator || '')) fields.add('warrantyUpdateIndicator');
+        if ((selectedAsset.warrantyStartDate || '') !== (prevRevision.warrantyStartDate || '')) fields.add('warrantyStartDate');
+        if ((selectedAsset.warrantyEndDate || '') !== (prevRevision.warrantyEndDate || '')) fields.add('warrantyEndDate');
         if (Number(selectedAsset.loadCurrent || 0) !== Number(prevRevision.loadCurrent || 0)) fields.add('loadCurrent');
         if (Number(selectedAsset.sheathCurrent || 0) !== Number(prevRevision.sheathCurrent || 0)) fields.add('sheathCurrent');
         if (Number(selectedAsset.surfaceTemperature || 0) !== Number(prevRevision.surfaceTemperature || 0)) fields.add('surfaceTemperature');
@@ -688,7 +708,19 @@ export default function AssetRecord({
   const [editAssetValue, setEditAssetValue] = useState<string>('');
   const [editQrDocument, setEditQrDocument] = useState<string>('');
   const [editPhase, setEditPhase] = useState<string>('');
+  const [editRegistrationMethod, setEditRegistrationMethod] = useState<RegistrationMethod>(REG_METHOD_ZPMC001);
+  const [editMaterialCode, setEditMaterialCode] = useState<string>('');
+  const [editBatch, setEditBatch] = useState<string>('');
+  const [editPoNumber, setEditPoNumber] = useState<string>('');
+  const [editPoItem, setEditPoItem] = useState<string>('');
+  const [editMaintenanceArea, setEditMaintenanceArea] = useState<string>('');
+  const [editWarrantyUpdateIndicator, setEditWarrantyUpdateIndicator] = useState<string>('');
+  const [editWarrantyStartDate, setEditWarrantyStartDate] = useState<string>('');
+  const [editWarrantyEndDate, setEditWarrantyEndDate] = useState<string>('');
+  const [zmmeValidationError, setZmmeValidationError] = useState<string | null>(null);
   const [showAdvancedEdit, setShowAdvancedEdit] = useState<boolean>(false);
+
+  const isSelectedAssetZmme020 = isZmme020Method(editRegistrationMethod);
 
   // Online PD Amplitude
   const [editOnlinePdAmplitude, setEditOnlinePdAmplitude] = useState<string>('');
@@ -747,15 +779,15 @@ export default function AssetRecord({
     }
   }, [editVoltage, isEditing]);
 
-  // Sync editManufacturer when editEqType changes during editing
+  // Sync editManufacturer when editEqType changes during editing (Legacy ZPMC001 assets only; ZMME020 uses SAP Brand Library)
   useEffect(() => {
-    if (isEditing && editEqType) {
+    if (isEditing && editEqType && !isZmme020Method(editRegistrationMethod)) {
       const availableBrands = getManufacturersForEquipmentType(editEqType);
       if (!editManufacturer || !availableBrands.includes(editManufacturer)) {
         setEditManufacturer(availableBrands[0] || 'Others');
       }
     }
-  }, [editEqType, isEditing]);
+  }, [editEqType, isEditing, editRegistrationMethod]);
 
   // AI Guidance text
   const [aiRecommendation, setAiRecommendation] = useState<string>('');
@@ -1007,7 +1039,7 @@ export default function AssetRecord({
     setEditCity(asset.city || '');
     setEditEqType(asset.equipmentType || 'Underground Cable');
     setEditManufacturer(asset.manufacturer || '');
-    setEditCountry(asset.country || '');
+    setEditCountry(normalizeCountryToFullName(asset.country || ''));
     setEditLocationType(asset.locationType || 'Substation');
     setEditSubstation(asset.substationName || '');
     setEditLandmark(asset.landmark || '');
@@ -1034,6 +1066,18 @@ export default function AssetRecord({
     setEditAssetValue(asset.assetValue || '');
     setEditQrDocument(asset.qrDocument || '');
     setEditPhase(asset.phase || '');
+
+    // ZMME020 Registration Method & SerData fields (Cols AJ–AR; legacy rows default to ZPMC001)
+    setEditRegistrationMethod(normalizeRegistrationMethod(asset.registrationMethod));
+    setEditMaterialCode(asset.materialCode || '');
+    setEditBatch(asset.batch || '');
+    setEditPoNumber(asset.poNumber || '');
+    setEditPoItem(asset.poItem || '');
+    setEditMaintenanceArea(asset.maintenanceArea || '');
+    setEditWarrantyUpdateIndicator(asset.warrantyUpdateIndicator || '');
+    setEditWarrantyStartDate(asset.warrantyStartDate || '');
+    setEditWarrantyEndDate(asset.warrantyEndDate || '');
+    setZmmeValidationError(null);
 
     // Engineering
     setEditLoadCurrent(asset.loadCurrent?.toString() || '');
@@ -1296,7 +1340,7 @@ export default function AssetRecord({
         city: editCity,
         equipmentType: editEqType,
         manufacturer: editManufacturer || 'Prysmian Group',
-        country: editCountry || 'Thailand',
+        country: normalizeCountryToFullName(editCountry || 'Thailand'),
         locationType: editLocationType,
         substationName: editSubstation || 'Main Station',
         landmark: editLandmark || 'No landmarks',
@@ -1332,7 +1376,20 @@ export default function AssetRecord({
         visualPictureUrl: finalVisualUrl || visualPreview,
         thermalImageUrl: finalThermalUrl || thermalPreview,
         qrDocument: (editQrDocument || '').trim(),
-        phase: (editPhase || '').trim()
+        phase: (editPhase || '').trim(),
+        registrationMethod: normalizeRegistrationMethod(editRegistrationMethod),
+        materialCode: (editMaterialCode || '').trim(),
+        batch: (editBatch || '').trim(),
+        poNumber: (editPoNumber || '').trim(),
+        poItem: (editPoItem || '').trim(),
+        maintenanceArea: (editMaintenanceArea || '').trim(),
+        warrantyUpdateIndicator: (editWarrantyUpdateIndicator || '').trim(),
+        warrantyStartDate: isZmme020Method(editRegistrationMethod)
+          ? resolveZmme020WarrantyDates(editInstallationDate, editWarrantyStartDate, editWarrantyEndDate).warrantyStartDate
+          : (editWarrantyStartDate || '').trim(),
+        warrantyEndDate: isZmme020Method(editRegistrationMethod)
+          ? resolveZmme020WarrantyDates(editInstallationDate, editWarrantyStartDate, editWarrantyEndDate).warrantyEndDate
+          : (editWarrantyEndDate || '').trim()
       };
 
       // Compute dynamic health metrics
@@ -1375,7 +1432,7 @@ export default function AssetRecord({
         city: editCity,
         equipmentType: editEqType,
         manufacturer: editManufacturer || 'Prysmian Group',
-        country: editCountry || 'Thailand',
+        country: normalizeCountryToFullName(editCountry || 'Thailand'),
         locationType: editLocationType,
         substationName: editSubstation || 'Main Station',
         landmark: editLandmark || 'No landmarks',
@@ -1402,7 +1459,16 @@ export default function AssetRecord({
         assetValue: editAssetValue || 'N/A',
         equipmentId: updatedEquipmentId,
         qrDocument: (editQrDocument || '').trim(),
-        phase: (editPhase || '').trim()
+        phase: (editPhase || '').trim(),
+        registrationMethod: normalizeRegistrationMethod(editRegistrationMethod),
+        materialCode: (editMaterialCode || '').trim(),
+        batch: (editBatch || '').trim(),
+        poNumber: (editPoNumber || '').trim(),
+        poItem: (editPoItem || '').trim(),
+        maintenanceArea: (editMaintenanceArea || '').trim(),
+        warrantyUpdateIndicator: (editWarrantyUpdateIndicator || '').trim(),
+        warrantyStartDate: updatedAsset.warrantyStartDate || '',
+        warrantyEndDate: updatedAsset.warrantyEndDate || ''
       };
 
       const engPayload: Record<string, any> = {
@@ -1436,7 +1502,7 @@ export default function AssetRecord({
           resolved.genTitle,
           resolved.genRowIndex,
           genPayload,
-          'A:AI',
+          'A:AR',
           resolved.genHeaders,
           resolved.genExistingRow
         );
@@ -1674,10 +1740,15 @@ export default function AssetRecord({
       // Preserve original equipmentId when logging a new maintenance record for an existing asset
       const updatedEquipmentId = selectedAsset.equipmentId;
 
-      // 2. Write as Appended Rows
+      const resolvedNewMethod = normalizeRegistrationMethod(editRegistrationMethod);
+      const resolvedNewWarranty = isZmme020Method(resolvedNewMethod)
+        ? resolveZmme020WarrantyDates(editInstallationDate, editWarrantyStartDate, editWarrantyEndDate)
+        : { warrantyStartDate: (editWarrantyStartDate || '').trim(), warrantyEndDate: (editWarrantyEndDate || '').trim() };
+
+      // 2. Write as Appended Rows (44 Columns A–AR)
       const generalRow = [
         rowNum, timestamp, user.name, editVoltage, editCity, editEqType,
-        editManufacturer || 'Prysmian Group', editCountry || 'Thailand', editLocationType,
+        editManufacturer || 'Prysmian Group', normalizeCountryToFullName(editCountry || 'Thailand'), editLocationType,
         editSubstation || 'Main Station', editLandmark || 'No landmarks',
         `${editLat || '13.7563'}, ${editLng || '100.5018'}`, editRegYear,
         finalPeaNumber, finalAssetNumber, finalAdsNumber,
@@ -1685,7 +1756,16 @@ export default function AssetRecord({
         editCostCenter || 'N/A', editGistag || 'N/A', editClass || 'N/A', editContractNumber || 'N/A',
         editFeeder || 'N/A', editSubstationId || 'N/A', editOperateId || 'N/A', editSerialNumber || 'N/A',
         editModel || 'N/A', editWorkOrder || 'N/A', editSize || 'N/A', editAssetValue || 'N/A',
-        updatedEquipmentId, (editQrDocument || '').trim(), (editPhase || '').trim()
+        updatedEquipmentId, (editQrDocument || '').trim(), (editPhase || '').trim(),
+        resolvedNewMethod,
+        (editMaterialCode || '').trim(),
+        (editBatch || '').trim(),
+        (editPoNumber || '').trim(),
+        (editPoItem || '').trim(),
+        (editMaintenanceArea || '').trim(),
+        (editWarrantyUpdateIndicator || '').trim(),
+        resolvedNewWarranty.warrantyStartDate,
+        resolvedNewWarranty.warrantyEndDate
       ];
 
       const engineeringRow = [
@@ -1712,7 +1792,7 @@ export default function AssetRecord({
         city: editCity,
         equipmentType: editEqType,
         manufacturer: editManufacturer || 'Prysmian Group',
-        country: editCountry || 'Thailand',
+        country: normalizeCountryToFullName(editCountry || 'Thailand'),
         locationType: editLocationType,
         substationName: editSubstation || 'Main Station',
         landmark: editLandmark || 'No landmarks',
@@ -1749,7 +1829,16 @@ export default function AssetRecord({
         visualPictureUrl: finalVisualUrl || visualPreview,
         thermalImageUrl: finalThermalUrl || thermalPreview,
         qrDocument: (editQrDocument || '').trim(),
-        phase: (editPhase || '').trim()
+        phase: (editPhase || '').trim(),
+        registrationMethod: resolvedNewMethod,
+        materialCode: (editMaterialCode || '').trim(),
+        batch: (editBatch || '').trim(),
+        poNumber: (editPoNumber || '').trim(),
+        poItem: (editPoItem || '').trim(),
+        maintenanceArea: (editMaintenanceArea || '').trim(),
+        warrantyUpdateIndicator: (editWarrantyUpdateIndicator || '').trim(),
+        warrantyStartDate: resolvedNewWarranty.warrantyStartDate,
+        warrantyEndDate: resolvedNewWarranty.warrantyEndDate
       };
 
       const { score, status } = calculateHealth({
@@ -2385,6 +2474,14 @@ export default function AssetRecord({
                     {selectedAsset.healthStatus} Status - Health Index: {selectedAsset.healthScore}/100
                   </span>
                   
+                  <span className={`text-[9px] font-black font-mono px-2 py-0.5 rounded-sm tracking-wider ${
+                    isSelectedAssetZmme020
+                      ? 'bg-teal-500/25 text-teal-200 border border-teal-400/40'
+                      : 'bg-white/15 text-purple-100 border border-white/20'
+                  }`}>
+                    {editRegistrationMethod}
+                  </span>
+
                   {selectedAsset.adsNumber && (
                     <span className="text-[9px] font-bold bg-purple-800 text-purple-200 px-2 py-0.5 rounded-sm">
                       ADS: {selectedAsset.adsNumber}
@@ -2534,6 +2631,30 @@ export default function AssetRecord({
                         disabled={true}
                         className="w-full bg-gray-100 border border-gray-200 rounded-lg py-1.5 px-3 text-xs font-semibold text-gray-500 cursor-not-allowed select-none"
                       />
+                    </div>
+
+                    <div className="flex flex-col">
+                      {renderFieldLabel('Registration Method', 'registrationMethod', 'Col AJ')}
+                      <select
+                        value={editRegistrationMethod}
+                        onChange={e => {
+                          const nextMethod = normalizeRegistrationMethod(e.target.value);
+                          setEditRegistrationMethod(nextMethod);
+                          setZmmeValidationError(null);
+                          if (isZmme020Method(nextMethod) && !editWarrantyStartDate && editInstallationDate) {
+                            const w = resolveZmme020WarrantyDates(editInstallationDate);
+                            setEditWarrantyStartDate(w.warrantyStartDate);
+                            setEditWarrantyEndDate(w.warrantyEndDate);
+                          }
+                        }}
+                        disabled={!isEditing}
+                        className={`${getInputClassName('registrationMethod', true)} font-mono ${
+                          isSelectedAssetZmme020 && !isEditing ? '!bg-teal-50 !text-teal-900 !border-teal-200' : ''
+                        }`}
+                      >
+                        <option value={REG_METHOD_ZPMC001}>{REG_METHOD_ZPMC001}</option>
+                        <option value={REG_METHOD_ZMME020}>{REG_METHOD_ZMME020}</option>
+                      </select>
                     </div>
 
                     <div className="flex flex-col">
@@ -2721,62 +2842,125 @@ export default function AssetRecord({
                       Cable Technical Specifications
                     </span>
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="flex flex-col">
-                        {renderFieldLabel('Manufacturer', 'manufacturer')}
-                        <select
-                          value={editManufacturer}
-                          onChange={e => {
-                            const newM = e.target.value;
-                            setEditManufacturer(newM);
-                            const defaultCountry = getDefaultCountryForManufacturer(newM);
-                            if (defaultCountry) {
-                              setEditCountry(defaultCountry);
-                            }
-                          }}
-                          disabled={!isEditing}
-                          className={getInputClassName('manufacturer', true)}
-                        >
-                          {getManufacturersForEquipmentType(editEqType).map(m => <option key={m} value={m}>{m}</option>)}
-                        </select>
-                      </div>
-                      <div className="flex flex-col">
-                        {renderFieldLabel('Country of Origin', 'country')}
-                        <select
-                          value={editCountry}
-                          onChange={e => setEditCountry(e.target.value)}
-                          disabled={!isEditing}
-                          className={getInputClassName('country', true)}
-                        >
-                          {COUNTRIES_OF_ORIGIN.map(c => <option key={c} value={c}>{c}</option>)}
-                        </select>
-                      </div>
-                    </div>
+                    {isSelectedAssetZmme020 ? (
+                      <>
+                        <div className="bg-teal-50/60 border border-teal-200 rounded-xl p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[9px] font-black uppercase tracking-wider text-teal-900">
+                              SAP Library Brand & Model (ZMME020)
+                            </span>
+                            <span className="text-[9px] font-mono text-teal-700 font-bold">
+                              538 Brands
+                            </span>
+                          </div>
+                          <SapBrandModelPicker
+                            brand={editManufacturer}
+                            model={editModel}
+                            disabled={!isEditing}
+                            compact
+                            brandLabel="Manufacturer / SAP Brand"
+                            modelLabel="SAP Model"
+                            brandError={isEditing ? validateSapBrandAndModel(editManufacturer, editModel).brandError : undefined}
+                            modelError={isEditing ? validateSapBrandAndModel(editManufacturer, editModel).modelError : undefined}
+                            onBrandChange={(newBrand, autoModel) => {
+                              setEditManufacturer(newBrand);
+                              if (autoModel !== undefined) setEditModel(autoModel);
+                              setZmmeValidationError(null);
+                              const defaultCountry = getDefaultCountryForManufacturer(newBrand);
+                              if (defaultCountry) setEditCountry(defaultCountry);
+                            }}
+                            onModelChange={(newModel) => {
+                              setEditModel(newModel);
+                              setZmmeValidationError(null);
+                            }}
+                          />
+                        </div>
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="flex flex-col">
-                        {renderFieldLabel('Model', 'model')}
-                        <input
-                          type="text"
-                          placeholder="Model..."
-                          value={editModel}
-                          onChange={e => setEditModel(e.target.value)}
-                          disabled={!isEditing}
-                          className={getInputClassName('model')}
-                        />
-                      </div>
-                      <div className="flex flex-col">
-                        {renderFieldLabel('Serial Number', 'serialNumber')}
-                        <input
-                          type="text"
-                          placeholder="S/N..."
-                          value={editSerialNumber}
-                          onChange={e => setEditSerialNumber(e.target.value)}
-                          disabled={!isEditing}
-                          className={getInputClassName('serialNumber')}
-                        />
-                      </div>
-                    </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Country of Origin', 'country')}
+                            <select
+                              value={editCountry}
+                              onChange={e => setEditCountry(e.target.value)}
+                              disabled={!isEditing}
+                              className={getInputClassName('country', true)}
+                            >
+                              {COUNTRIES_OF_ORIGIN.map(c => <option key={c} value={c}>{c}</option>)}
+                            </select>
+                          </div>
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Serial Number', 'serialNumber')}
+                            <input
+                              type="text"
+                              placeholder="S/N..."
+                              value={editSerialNumber}
+                              onChange={e => setEditSerialNumber(e.target.value)}
+                              disabled={!isEditing}
+                              className={getInputClassName('serialNumber')}
+                            />
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Manufacturer', 'manufacturer')}
+                            <select
+                              value={editManufacturer}
+                              onChange={e => {
+                                const newM = e.target.value;
+                                setEditManufacturer(newM);
+                                const defaultCountry = getDefaultCountryForManufacturer(newM);
+                                if (defaultCountry) {
+                                  setEditCountry(defaultCountry);
+                                }
+                              }}
+                              disabled={!isEditing}
+                              className={getInputClassName('manufacturer', true)}
+                            >
+                              {getManufacturersForEquipmentType(editEqType).map(m => <option key={m} value={m}>{m}</option>)}
+                            </select>
+                          </div>
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Country of Origin', 'country')}
+                            <select
+                              value={editCountry}
+                              onChange={e => setEditCountry(e.target.value)}
+                              disabled={!isEditing}
+                              className={getInputClassName('country', true)}
+                            >
+                              {COUNTRIES_OF_ORIGIN.map(c => <option key={c} value={c}>{c}</option>)}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Model', 'model')}
+                            <input
+                              type="text"
+                              placeholder="Model..."
+                              value={editModel}
+                              onChange={e => setEditModel(e.target.value)}
+                              disabled={!isEditing}
+                              className={getInputClassName('model')}
+                            />
+                          </div>
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Serial Number', 'serialNumber')}
+                            <input
+                              type="text"
+                              placeholder="S/N..."
+                              value={editSerialNumber}
+                              onChange={e => setEditSerialNumber(e.target.value)}
+                              disabled={!isEditing}
+                              className={getInputClassName('serialNumber')}
+                            />
+                          </div>
+                        </div>
+                      </>
+                    )}
 
                     <div className="grid grid-cols-2 gap-2">
                       <div className="flex flex-col">
@@ -2902,6 +3086,124 @@ export default function AssetRecord({
                         />
                       </div>
                     </div>
+
+                    {/* Dedicated ZMME020 SerData & Warranty Section (Visible only for ZMME020 assets) */}
+                    {isSelectedAssetZmme020 && (
+                      <div className="bg-teal-50/70 border border-teal-200 rounded-xl p-3 space-y-2.5 mt-2">
+                        <div className="flex items-center justify-between border-b border-teal-200/80 pb-1.5">
+                          <span className="text-[9px] font-black text-teal-900 uppercase tracking-wider">
+                            ZMME020 SerData & Warranty (Cols AK–AR)
+                          </span>
+                          <span className="text-[9px] font-mono font-bold bg-teal-700 text-white px-1.5 py-0.5 rounded">
+                            SerData
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Material Code *', 'materialCode', 'Col AK')}
+                            <input
+                              type="text"
+                              placeholder="e.g. 1020150215"
+                              value={editMaterialCode}
+                              onChange={e => {
+                                setEditMaterialCode(e.target.value);
+                                setZmmeValidationError(null);
+                              }}
+                              disabled={!isEditing}
+                              className={`${getInputClassName('materialCode')} font-mono`}
+                            />
+                          </div>
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Batch', 'batch', 'Col AL')}
+                            <input
+                              type="text"
+                              placeholder="Batch..."
+                              value={editBatch}
+                              onChange={e => setEditBatch(e.target.value)}
+                              disabled={!isEditing}
+                              className={`${getInputClassName('batch')} font-mono`}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="flex flex-col">
+                            {renderFieldLabel('PO Number', 'poNumber', 'Col AM')}
+                            <input
+                              type="text"
+                              placeholder="PO Number..."
+                              value={editPoNumber}
+                              onChange={e => setEditPoNumber(e.target.value)}
+                              disabled={!isEditing}
+                              className={`${getInputClassName('poNumber')} font-mono`}
+                            />
+                          </div>
+                          <div className="flex flex-col">
+                            {renderFieldLabel('PO Item', 'poItem', 'Col AN')}
+                            <input
+                              type="text"
+                              placeholder="e.g. 10"
+                              value={editPoItem}
+                              onChange={e => setEditPoItem(e.target.value)}
+                              disabled={!isEditing}
+                              className={`${getInputClassName('poItem')} font-mono`}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Maintenance Area', 'maintenanceArea', 'Col AO')}
+                            <input
+                              type="text"
+                              placeholder="e.g. C2"
+                              value={editMaintenanceArea}
+                              onChange={e => setEditMaintenanceArea(e.target.value)}
+                              disabled={!isEditing}
+                              className={`${getInputClassName('maintenanceArea')} font-mono`}
+                            />
+                          </div>
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Warranty Flag', 'warrantyUpdateIndicator', 'Col AP')}
+                            <select
+                              value={editWarrantyUpdateIndicator}
+                              onChange={e => setEditWarrantyUpdateIndicator(e.target.value)}
+                              disabled={!isEditing}
+                              className={`${getInputClassName('warrantyUpdateIndicator', true)} font-mono`}
+                            >
+                              <option value="">Blank (Standard)</option>
+                              <option value="X">X (Update)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Warranty Start', 'warrantyStartDate', 'Col AQ')}
+                            <input
+                              type="text"
+                              placeholder="YYYYMMDD"
+                              value={editWarrantyStartDate}
+                              onChange={e => setEditWarrantyStartDate(e.target.value)}
+                              disabled={!isEditing}
+                              className={`${getInputClassName('warrantyStartDate')} font-mono tabular-nums`}
+                            />
+                          </div>
+                          <div className="flex flex-col">
+                            {renderFieldLabel('Warranty End', 'warrantyEndDate', 'Col AR')}
+                            <input
+                              type="text"
+                              placeholder="YYYYMMDD"
+                              value={editWarrantyEndDate}
+                              onChange={e => setEditWarrantyEndDate(e.target.value)}
+                              disabled={!isEditing}
+                              className={`${getInputClassName('warrantyEndDate')} font-mono tabular-nums`}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-3 gap-1.5">
                       <div className="flex flex-col">
@@ -3350,6 +3652,12 @@ export default function AssetRecord({
 
                       <div className="text-[10px] space-y-1 text-gray-600 border-t border-gray-100 pt-2">
                         <div className="flex justify-between">
+                          <span className="font-medium text-gray-400">Registration Method:</span>
+                          <span className={`font-bold font-mono ${isSelectedAssetZmme020 ? 'text-teal-800' : 'text-purple-900'}`}>
+                            {editRegistrationMethod}
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
                           <span className="font-medium text-gray-400">Registered By:</span>
                           <span className="font-bold text-gray-800">{selectedAsset.operatorName || 'System'}</span>
                         </div>
@@ -3392,6 +3700,14 @@ export default function AssetRecord({
                 </div>
               )}
 
+              {/* Inline ZMME020 Validation Notice */}
+              {isEditing && zmmeValidationError && (
+                <div className="bg-red-50 border border-red-300 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-red-800 font-semibold">
+                  <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <span>{zmmeValidationError}</span>
+                </div>
+              )}
+
               {/* Card Footer Actions */}
               <div className="border-t border-gray-100 pt-5 flex flex-wrap justify-end gap-3 mt-4">
                 {!isEditing && canUserUploadOrEdit(user) && (
@@ -3423,7 +3739,23 @@ export default function AssetRecord({
                 {isEditing ? (
                   <button
                     type="button"
-                    onClick={() => setShowSaveChoiceModal(true)}
+                    onClick={() => {
+                      if (isSelectedAssetZmme020) {
+                        const issues: string[] = [];
+                        if (!editMaterialCode.trim()) {
+                          issues.push('Material Code (Col AK) is required for ZMME020 assets.');
+                        }
+                        const sapCheck = validateSapBrandAndModel(editManufacturer, editModel);
+                        if (!sapCheck.validBrand && sapCheck.brandError) issues.push(sapCheck.brandError);
+                        if (!sapCheck.validModel && sapCheck.modelError) issues.push(sapCheck.modelError);
+                        if (issues.length > 0) {
+                          setZmmeValidationError(issues.join(' '));
+                          return;
+                        }
+                      }
+                      setZmmeValidationError(null);
+                      setShowSaveChoiceModal(true);
+                    }}
                     disabled={saving}
                     className="bg-purple-900 hover:bg-purple-950 text-white px-5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer shadow-md disabled:bg-purple-800/50 animate-fadeIn"
                   >
